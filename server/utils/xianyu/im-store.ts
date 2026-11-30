@@ -66,6 +66,11 @@ function messageKey(parts: (string | number)[]): string {
  * 消息会经平台同步通道以 isSelf 事件原样回传。命中 10 分钟内同会话同内容的引擎发出记录
  * → 返回其来源标记, 调用方据此跳过重复落库 / 跳过「人工回复」误判 (暂停+决策日志)。
  * 真正的 APP 人工回复没有先行落库的引擎记录 (send_source='') → 不命中, 走人工语义。
+ *
+ * 兜底匹配决策日志 (v2.4.0 补口子): 代理模式下回声事件可能先于 action_result (出站落库)
+ * 到达, im_messages 里还没有引擎发出记录 — 此时用 auto_reply_logs 兜底 (决策即落库,
+ * 先于代理执行): reply_sent (关键词/AI/指定商品/默认) 与 auto_delivered (发货消息)
+ * 且已下发的行, reply_text 与回声内容一致即命中。
  */
 export async function findRecentEngineSent(
   db: Awaited<ReturnType<typeof getDb>>,
@@ -82,7 +87,19 @@ export async function findRecentEngineSent(
       [cookieId, chatId, content],
     )
     .catch(() => null)
-  return row?.send_source || ''
+  if (row?.send_source) return row.send_source
+  const logRow = await db
+    .get<{ reply_strategy: string }>(
+      `SELECT reply_strategy FROM auto_reply_logs
+       WHERE cookie_id = ? AND chat_id = ? AND decision_reason IN ('reply_sent', 'auto_delivered')
+         AND send_status IN ('sent', 'success')
+         AND created_at >= datetime('now', '-10 minutes')
+         AND instr(reply_text, ?) > 0
+       ORDER BY id DESC LIMIT 1`,
+      [cookieId, chatId, content],
+    )
+    .catch(() => null)
+  return logRow?.reply_strategy || ''
 }
 
 export interface ImUpsertResult {

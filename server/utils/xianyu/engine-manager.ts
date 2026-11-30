@@ -426,10 +426,11 @@ async function executeActions(actions: EngineAction[]): Promise<void> {
     try {
       if (action.type === 'send_text') {
         await client.sendText(action.chat_id, action.to_user_id, action.text, action.delay_ms)
-        void persistOutgoingMessage(action.account, action.chat_id, action.to_user_id, action.text, 'text', !!(action as any).is_ai, (action as any).msg_source || '')
+        // await 落库 (v2.4.0): 出站记录必须先于平台回声落库, 回声甄别才查得到
+        await persistOutgoingMessage(action.account, action.chat_id, action.to_user_id, action.text, 'text', !!(action as any).is_ai, (action as any).msg_source || '')
       } else {
         await client.sendImage(action.chat_id, action.to_user_id, action.image_url, action.width, action.height, action.delay_ms)
-        void persistOutgoingMessage(action.account, action.chat_id, action.to_user_id, action.image_url, 'image', !!(action as any).is_ai, (action as any).msg_source || '')
+        await persistOutgoingMessage(action.account, action.chat_id, action.to_user_id, action.image_url, 'image', !!(action as any).is_ai, (action as any).msg_source || '')
       }
       await markActionResult(action, true, '')
     } catch (e: any) {

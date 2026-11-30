@@ -252,6 +252,10 @@ const SYSTEM_NOTICE_TEXTS = new Set([
   '[我发起了退款申请]',
   '[买家已拍下，待付款]',
   '[退款成功，钱款已原路退返]',
+  // (v2.4.0) 卖家侧发货回执: 虚拟发货确认后平台以 isSelf 形式下发, 不是人工回复 —
+  // 不暂停会话、不写 manual_reply_pause 日志 (自动发货凭证被误判为人工回复的根因之一)
+  '[我已发货，请查看发货凭证]',
+  '[我已发货]',
 ])
 
 /** 变体归一化集合: 全/半角逗号与内部空白差异的兜底匹配 (平台不同入口下发文本可能有变体)。 */
@@ -385,10 +389,21 @@ export async function handleChatEvent(
   // 引擎回声甄别 (v2.4.0): 引擎自动发出的消息 (关键词/AI/发货/后台手动发送) 会经平台同步
   // 以 isSelf 原样回传 — 命中近期引擎发出记录时是回声不是人工回复, 直接跳过,
   // 不再误写 manual_reply_pause 决策日志、不再误暂停会话 (发货凭证被记成人工回复的根因)
+  // 平台卖家侧回执甄别 (v2.4.0): [我已发货，请查看发货凭证] 等发货回执由平台以 isSelf
+  // 下发, 引擎发送记录里没有该内容 — 按系统通知文本甄别, 落 system_notice 日志 (不暂停)
   if (msg.isSelf) {
     const echoSource = await findRecentEngineSent(db, cookieId, msg.chatId, msg.content)
     if (echoSource) {
       logWarn(`[${cookieId}] 会话 ${msg.chatId} isSelf 消息命中引擎发出回声 (来源 ${echoSource}), 跳过人工暂停判定`)
+      return []
+    }
+    if (isSystemNotice(msg.content)) {
+      await addLog(db, cookieId, msg, opts, {
+        process_status: 'skipped',
+        decision_reason: 'system_notice',
+        reply_strategy: 'none',
+        reply_text: `平台卖家侧回执 (isSelf), 非人工回复: ${msg.content.slice(0, 100)}`,
+      })
       return []
     }
     const pauseRow = await db
@@ -2097,6 +2112,8 @@ async function autoDeliver(
     )
     // 决策日志: 发货成功全程可见, 发送内容随消息发送结果回写 (log_id 联动 markActionResult)
     // 仿真测试: send_status 直接终态 success (无真实发送动作, 无代理回报闭环)
+    // reply_text 含卡券内容 + 附加消息 (v2.4.0): 附加消息也是实际发送内容, 发货日志
+    // 完整呈现; 同时供引擎回声兜底匹配 (im-store.findRecentEngineSent) 使用
     const deliveryLogId = await addLog(db, cookieId, logMsg, opts, {
       process_status: 'success',
       decision_reason: 'auto_delivered',
@@ -2104,6 +2121,7 @@ async function autoDeliver(
       matched_keyword: `规则 #${rule.id} · 卡券「${card.name}」× ${total}`,
       reply_text: [
         extract.items.map((c) => c.preview).join(' | '),
+        ...(replyMsg ? [replyMsg] : []),
         ...(opts.isTest ? ['[仿真] 全链路已走通: 未真实发货/未发送消息/未扣卡券库存/未计规则次数/未推通知'] : []),
       ].join('\n').slice(0, 400),
       // (v2.1.7) 凭证模式且无聊天动作时直接落终态「发货凭证」; 有消息动作仍走 pending→代理回报闭环

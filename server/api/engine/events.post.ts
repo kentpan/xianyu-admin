@@ -230,9 +230,11 @@ export default defineEventHandler(
                 // AI 标志 (v2.3.0): reply_strategy=ai 的日志随单落 is_ai (仅管理后台可见)
                 // 来源标记 (v2.4.0): reply_strategy 作为 send_source 落库, 与内置引擎
                 // executeActions 的 EngineAction.msg_source 同语义 (回声去重/知识库过滤依赖)
+                // await 落库 (v2.4.0 补口子): 回声事件可能同批次先后到达, 出站记录必须
+                // 先于同批 chat 事件的回声甄别落库, 否则回声检测查空误判人工回复
                 const strategy = String(logRow.reply_strategy || '')
                 const source = ['ai', 'keyword', 'item_replay', 'default', 'delivery'].includes(strategy) ? strategy : ''
-                void persistOutgoingMessage(
+                await persistOutgoingMessage(
                   logRow.cookie_id || account,
                   logRow.chat_id,
                   logRow.sender_user_id || '',
