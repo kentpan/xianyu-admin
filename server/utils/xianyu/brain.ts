@@ -146,12 +146,15 @@ async function emitReplyActions(
   // 相同回复静默 (v2.1.5): 上一条已发出的自动回复与本次内容相同 → 跳过不重复回复。
   // 覆盖关键词回复 / AI 回复 / 指定商品回复 / 默认回复全部链路 (买家重复发同一关键词只回一次,
   // 换话题即恢复回复); 决策日志落 duplicate_reply 可追溯。
+  // 发送失败的行不参与静默 (v2.4.0): 发送失败后买家重发同一问题应重新回复,
+  // 否则一条发送失败的回复会把后续所有相同回复全部静默, 买家永远收不到。
   const pendingText = String(fields.reply_text || '').trim()
   if (pendingText) {
     const lastSent = await db
       .get<{ reply_text: string }>(
         `SELECT reply_text FROM auto_reply_logs
          WHERE cookie_id = ? AND chat_id = ? AND decision_reason = 'reply_sent' AND reply_text != ''
+           AND COALESCE(send_status, '') != 'failed'
          ORDER BY id DESC LIMIT 1`,
         [cookieId, msg.chatId],
       )

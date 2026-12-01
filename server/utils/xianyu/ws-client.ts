@@ -977,7 +977,18 @@ export class XianyuAccountClient {
 
   /* ---------------------------- 发送 (人化队列) ---------------------------- */
 
-  private enqueue(frame: string, delayMs: number): Promise<void> {
+  /**
+   * 发送聊天帧并等待平台回执 (按 mid 配对, v2.4.0 发送确认):
+   * MessageSend 是 lwp 请求, 平台会按 mid 回响应 — 帧写入 socket ≠ 送达。
+   * 会话失效/风控拒收时平台回错误码, 此前发送路径从不读取, 恒标「已发送」,
+   * 买家实际没收到而日志永远成功 (默认回复未送达的根因)。
+   * 人化队列/滑动窗口限速保持原语义; 回执等待在队列内串行, 不破坏节拍。
+   */
+  private sendChatFrame(frame: string, delayMs: number): Promise<void> {
+    let mid = ''
+    try {
+      mid = String(JSON.parse(frame)?.headers?.mid || '')
+    } catch {}
     const run = async () => {
       if (delayMs > 0) await sleep(delayMs)
       // 滑动窗口限速
@@ -991,8 +1002,29 @@ export class XianyuAccountClient {
       await sleep(800 + Math.floor(Math.random() * 1700))
       const ws = this.ws
       if (!ws || ws.readyState !== 1) throw new Error('连接未就绪, 发送取消')
-      ws.send(frame)
       this.sendTimestamps.push(Date.now())
+      if (!mid) {
+        // 无 mid 的帧无法配对回执, 直发 (理论不发生, 保底不阻断)
+        ws.send(frame)
+        return
+      }
+      const resp = await new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingRequests.delete(mid)
+          reject(new Error('发送回执超时 (12s 内平台未响应, 消息很可能未送达)'))
+        }, 12_000)
+        this.pendingRequests.set(mid, { resolve, reject, timer })
+        try {
+          ws.send(frame)
+        } catch (e: any) {
+          clearTimeout(timer)
+          this.pendingRequests.delete(mid)
+          reject(new Error(e?.message || 'WS 发送失败'))
+        }
+      })
+      if (resp?.code && resp.code !== 200) {
+        throw new Error(`平台拒收消息 (code=${resp.code})`)
+      }
     }
     const next = this.sendChain.then(run, run)
     this.sendChain = next.catch(() => {})
@@ -1000,11 +1032,11 @@ export class XianyuAccountClient {
   }
 
   sendText(chatId: string, toUserId: string, text: string, delayMs = 0): Promise<void> {
-    return this.enqueue(buildSendTextMsg(chatId, toUserId, this.myId, text), delayMs)
+    return this.sendChatFrame(buildSendTextMsg(chatId, toUserId, this.myId, text), delayMs)
   }
 
   sendImage(chatId: string, toUserId: string, imageUrl: string, width = 800, height = 600, delayMs = 0): Promise<void> {
-    return this.enqueue(buildSendImageMsg(chatId, toUserId, this.myId, imageUrl, width, height), delayMs)
+    return this.sendChatFrame(buildSendImageMsg(chatId, toUserId, this.myId, imageUrl, width, height), delayMs)
   }
 
   /* ---------------------------- WS 协议请求-响应 ---------------------------- */

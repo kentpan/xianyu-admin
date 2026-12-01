@@ -1547,7 +1547,18 @@ class XianyuAccountClient {
     this.sink.onRisk(this.cookieId, `${description}${punishUrl ? ` (挑战页: ${punishUrl.slice(0, 120)})` : ''} → 冷却 ${seconds}s`)
   }
 
-  enqueue(frame, delayMs) {
+  /**
+   * 发送聊天帧并等待平台回执 (按 mid 配对, v2.4.0 发送确认):
+   * MessageSend 是 lwp 请求, 平台会按 mid 回响应 — 帧写入 socket ≠ 送达。
+   * 会话失效/风控拒收时平台回错误码, 此前发送路径从不读取, 恒向后台回报成功,
+   * 买家实际没收到而日志永远成功。人化队列/限速/随机间隔语义不变;
+   * 回执等待在队列内串行, 不破坏节拍。与内置引擎 ws-client.sendChatFrame 同源语义。
+   */
+  sendChatFrame(frame, delayMs) {
+    let mid = ''
+    try {
+      mid = String(JSON.parse(frame)?.headers?.mid || '')
+    } catch {}
     const run = async () => {
       if (delayMs > 0) await sleep(delayMs)
       const now = Date.now()
@@ -1559,8 +1570,29 @@ class XianyuAccountClient {
       await sleep(800 + Math.floor(Math.random() * 1700))
       const ws = this.ws
       if (!ws || ws.readyState !== 1) throw new Error('连接未就绪, 发送取消')
-      ws.send(frame)
       this.sendTimestamps.push(Date.now())
+      if (!mid) {
+        // 无 mid 的帧无法配对回执, 直发 (理论不发生, 保底不阻断)
+        ws.send(frame)
+        return
+      }
+      const resp = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingRequests.delete(mid)
+          reject(new Error('发送回执超时 (12s 内平台未响应, 消息很可能未送达)'))
+        }, 12_000)
+        this.pendingRequests.set(mid, { resolve, reject, timer })
+        try {
+          ws.send(frame)
+        } catch (e) {
+          clearTimeout(timer)
+          this.pendingRequests.delete(mid)
+          reject(new Error(e?.message || 'WS 发送失败'))
+        }
+      })
+      if (resp?.code && resp.code !== 200) {
+        throw new Error(`平台拒收消息 (code=${resp.code})`)
+      }
     }
     const next = this.sendChain.then(run, run)
     this.sendChain = next.catch(() => {})
@@ -1568,11 +1600,11 @@ class XianyuAccountClient {
   }
 
   sendText(chatId, toUserId, text, delayMs = 0) {
-    return this.enqueue(buildSendTextMsg(chatId, toUserId, this.myId, text), delayMs)
+    return this.sendChatFrame(buildSendTextMsg(chatId, toUserId, this.myId, text), delayMs)
   }
 
   sendImage(chatId, toUserId, imageUrl, width = 800, height = 600, delayMs = 0) {
-    return this.enqueue(buildSendImageMsg(chatId, toUserId, this.myId, imageUrl, width, height), delayMs)
+    return this.sendChatFrame(buildSendImageMsg(chatId, toUserId, this.myId, imageUrl, width, height), delayMs)
   }
 
   requestRaw(frame, timeoutMs = 10_000) {
