@@ -1,4 +1,4 @@
-/** GET /api/messages — IM 会话列表 (im_conversations, 可按账号/关键词过滤)。 */
+/** GET /api/messages — IM 会话列表 (仅已同步在售商品, 可按账号/关键词过滤)。 */
 export default defineEventHandler(
   withApi(async (event) => {
     requireUser(event)
@@ -23,7 +23,7 @@ export default defineEventHandler(
       `SELECT cv.*, c.remark AS cookie_remark, ii.item_title
        FROM im_conversations cv
        LEFT JOIN cookies c ON c.id = cv.cookie_id
-       LEFT JOIN item_info ii ON ii.cookie_id = cv.cookie_id AND ii.item_id = cv.item_id
+       INNER JOIN item_info ii ON ii.cookie_id = cv.cookie_id AND ii.item_id = cv.item_id
        ${whereSql}
        ORDER BY cv.last_message_time DESC, cv.updated_at DESC
        LIMIT 200`,

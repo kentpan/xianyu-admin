@@ -64,7 +64,7 @@
             <tbody>
               <tr v-for="log in logs" :key="log.id">
                 <td class="whitespace-nowrap text-slate-500 dark:text-slate-400">{{ formatTimeFull(log.created_at) }}</td>
-                <td class="text-slate-500 dark:text-slate-400">{{ log.cookie_id }}</td>
+                <td class="text-slate-500 dark:text-slate-400">{{ log.cookie_remark || log.cookie_id }}</td>
                 <td class="max-w-[260px]">
                   <p class="font-medium text-slate-900 dark:text-white truncate">{{ log.sender_user_name || log.sender_user_id || '-' }}</p>
                   <p class="text-slate-500 dark:text-slate-400 truncate">{{ log.source_message || '-' }}</p>
@@ -119,6 +119,7 @@ async function load() {
       strategy: filterStrategy.value || undefined,
       keyword: filterKeyword.value || undefined,
       limit: 100,
+      on_sale: true,
     })
     logs.value = res.logs
     total.value = res.total
@@ -138,6 +139,7 @@ async function loadMore() {
       keyword: filterKeyword.value || undefined,
       limit: 100,
       offset: logs.value.length,
+      on_sale: true,
     })
     logs.value = logs.value.concat(res.logs)
   } catch (e: any) {
