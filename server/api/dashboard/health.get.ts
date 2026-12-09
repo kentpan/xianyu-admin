@@ -37,13 +37,13 @@ async function collectDbStats(db: any, driver: string): Promise<{ dbSize: number
     } catch (e) {
       console.log('[health] db file stat error:', e)
     }
-    const tables = await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").catch((e: any) => {
+    const tables = await db.listTables().catch((e: any) => {
       console.log('[health] sqlite tables query error:', e)
       return []
     })
     tableCount = tables.length
     for (const t of tables) {
-      const r = await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM "${t.name}"`).catch((e: any) => {
+      const r = await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM "${t}"`).catch((e: any) => {
         console.log('[health] table count query error:', e)
         return null
       })
@@ -56,8 +56,8 @@ async function collectDbStats(db: any, driver: string): Promise<{ dbSize: number
         const r = await db.get<{ c: number }>('SELECT COUNT(*) as c FROM information_schema.tables WHERE table_schema = DATABASE()')
         tableCount = r?.c || 0
       } else {
-        // D1/memory 基于 SQLite 引擎，可用 sqlite_master
-        const tables = await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        // D1/memory 基于 SQLite 引擎 — 统一走 listTables (含 _cf_ 内部表过滤)
+        const tables = await db.listTables()
         tableCount = tables.length
       }
     } catch (e) {

@@ -78,6 +78,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// DNS 解析锁定 IPv4 优先 (2026-12-10, fetch failed 链路根治):
+// 闲鱼接口域名 (h5api.m.goofish.com / passport.goofish.com) DNS 同时返回 AAAA 记录
+// (实测 h5api → 2408:4001:f10::2f7) 与 A 记录, Node ≥20 的 undici autoSelectFamily
+// (Happy Eyeballs) 默认对全部地址竞速连接 — 无 IPv6 路由的服务器上 IPv6 SYN 会黑洞
+// 挂起直到超时, 与 IPv4 失败一起汇总成 AggregateError → "每次启动/保活都偶发 fetch failed"
+// 的日常报错根因。ipv4first 让 IPv4 排第一被优先连接 (成功即用), IPv6 竞速拖累消除。
+// 单用途独立进程, 全局设置无副作用; 实际失败形式以部署后 describeApiError 解包日志为准。
+dns.setDefaultResultOrder('ipv4first')
+
 /* --------------------------------- 日志基础设施 (v2.2.0 面板依赖) ---------------------------------
  * console 之外同步双写: ① 脚本同目录 xianyu-proxy.log (5MB 轮转为 .log.1, 跨进程重启留存);
  * ② 进程内存环形缓冲 (最近 1500 行, 无盘可写时面板仍有日志可看)。
@@ -836,21 +845,11 @@ async function fetchTokenDetailed(cookieStr, deviceId) {
       spm_pre: 'a21ybx.home.sidebar.1.4c053da6vYwnmf',
       log_id: '4c053da6vYwnmf',
     })
-    const tokenUrl = `${TOKEN_API}?${params.toString()}`
-    const startedAt = Date.now()
-    let res
-    try {
-      res = await fetch(tokenUrl, {
-        method: 'POST',
-        headers: mtopHeaders(useCookie),
-        body: new URLSearchParams({ data: dataVal }).toString(),
-        signal: AbortSignal.timeout(30_000),
-      })
-    } catch (e) {
-      // Node fetch 网络层失败表面只有 "fetch failed", 真实 cause (ETIMEDOUT/ECONNRESET/DNS…)
-      // 藏在 e.cause 链里 — 用项目现成的 describeApiError 解包, 不让日志只剩一句 fetch failed
-      throw new Error(describeApiError(e, 'token 刷新', startedAt, 30_000))
-    }
+    const res = await fetchWithDiagnosis(`${TOKEN_API}?${params.toString()}`, {
+      method: 'POST',
+      headers: mtopHeaders(useCookie),
+      body: new URLSearchParams({ data: dataVal }).toString(),
+    }, 'token 刷新')
     const json = await res.json().catch(() => ({}))
     const ret = Array.isArray(json?.ret) ? json.ret : []
     const merged = { ...cookies }
@@ -915,12 +914,11 @@ async function fetchLoginUserDetailed(cookieStr) {
       spm_pre: 'a21ybx.item.want.1.12523da6waCtUp',
       log_id: '12523da6waCtUp',
     })
-    const res = await fetch(`${LOGINUSER_API}?${params.toString()}`, {
+    const res = await fetchWithDiagnosis(`${LOGINUSER_API}?${params.toString()}`, {
       method: 'POST',
       headers: mtopHeaders(useCookie),
       body: new URLSearchParams({ data: dataVal }).toString(),
-      signal: AbortSignal.timeout(30_000),
-    })
+    }, '登录态触摸')
     const json = await res.json().catch(() => ({}))
     const ret = Array.isArray(json?.ret) ? json.ret : []
     const merged = { ...cookies }
@@ -1001,7 +999,7 @@ async function renewLongLoginChain(cookieStr) {
       pageTraceId,
     }).toString()
     const rnd = String(Math.random())
-    const res = await fetch(`${PASSPORT_HAS_LOGIN_URL}?appName=xianyu&fromSite=77`, {
+    const res = await fetchWithDiagnosis(`${PASSPORT_HAS_LOGIN_URL}?appName=xianyu&fromSite=77`, {
       method: 'POST',
       redirect: 'manual',
       headers: passportHeaders({
@@ -1013,8 +1011,7 @@ async function renewLongLoginChain(cookieStr) {
         ...(jar['XSRF-TOKEN'] ? { 'x-xsrf-token': jar['XSRF-TOKEN'] } : {}),
       }),
       body,
-      signal: AbortSignal.timeout(PASSPORT_TIMEOUT_MS),
-    })
+    }, 'passport hasLogin', PASSPORT_TIMEOUT_MS)
     applyResult(res, 'hasLogin')
   } catch (e) {
     notes.push(`hasLogin:${String(e?.message || e).slice(0, 80)}`)
@@ -1029,7 +1026,7 @@ async function renewLongLoginChain(cookieStr) {
       fromSite: '0',
       ltl: 'true',
     }).toString()
-    const res = await fetch(`${PASSPORT_SILENT_HAS_LOGIN_URL}?${params}`, {
+    const res = await fetchWithDiagnosis(`${PASSPORT_SILENT_HAS_LOGIN_URL}?${params}`, {
       method: 'POST',
       redirect: 'manual',
       headers: passportHeaders({
@@ -1037,8 +1034,7 @@ async function renewLongLoginChain(cookieStr) {
         'accept-language': 'en,zh-CN;q=0.9,zh;q=0.8',
         Referer: 'https://www.goofish.com/',
       }),
-      signal: AbortSignal.timeout(PASSPORT_TIMEOUT_MS),
-    })
+    }, 'passport silentHasLogin', PASSPORT_TIMEOUT_MS)
     applyResult(res, 'silentHasLogin')
   } catch (e) {
     notes.push(`silentHasLogin:${String(e?.message || e).slice(0, 80)}`)
@@ -1046,7 +1042,7 @@ async function renewLongLoginChain(cookieStr) {
 
   // ③ setLoginSettings.do (status=0) — 下发新 havana_lgc2_77 (30 天长登录)
   try {
-    const res = await fetch(`${PASSPORT_SET_LOGIN_SETTINGS_URL}?fromSite=77&appName=xianyu&bizEntrance=web`, {
+    const res = await fetchWithDiagnosis(`${PASSPORT_SET_LOGIN_SETTINGS_URL}?fromSite=77&appName=xianyu&bizEntrance=web`, {
       method: 'POST',
       redirect: 'manual',
       headers: passportHeaders({
@@ -1056,8 +1052,7 @@ async function renewLongLoginChain(cookieStr) {
         referer: 'https://www.goofish.com/',
       }),
       body: 'status=0',
-      signal: AbortSignal.timeout(PASSPORT_TIMEOUT_MS),
-    })
+    }, 'passport setLoginSettings', PASSPORT_TIMEOUT_MS)
     applyResult(res, 'setLoginSettings')
   } catch (e) {
     notes.push(`setLoginSettings:${String(e?.message || e).slice(0, 80)}`)
@@ -1699,20 +1694,27 @@ function apiLabel(url) {
 
 /** 把底层 fetch 错误翻译成人话: 超时/断连/限速/鉴权 一眼可辨, 并附请求标签与耗时。
  *  Node fetch 表面只给 "fetch failed", 真实原因 (ETIMEDOUT/ECONNRESET/DNS…) 全藏在
- *  e.cause 链里 — 此处逐层解包后再匹配, 绝不让日志只留一句 fetch failed。 */
+ *  e.cause 链里 — 此处逐层解包后再匹配, 绝不让日志只留一句 fetch failed。
+ *  AggregateError (Happy Eyeballs 多地址连接失败, IPv6/IPv4 竞速全败) 的具体 errno
+ *  藏在 errors[] 数组里 — 线上实证 "fetch failed → AggregateError" 看不到真相,
+ *  递归展开后直接显示每个地址的失败原因 (哪个协议栈/IP 超时/拒绝)。 */
 function describeApiError(e, label, startedAt, timeoutMs) {
   const elapsed = Date.now() - startedAt
   const causes = []
-  let cur = e
-  for (let i = 0; i < 4 && cur; i++) {
+  // 递归收集 cause 链 + AggregateError.errors 数组 (广度优先, 防嵌套风暴限深 12)
+  const queue = [e]
+  for (let i = 0; i < queue.length && queue.length <= 12; i++) {
+    const cur = queue[i]
+    if (!cur) continue
     causes.push(String(cur?.message || cur))
-    cur = cur?.cause
+    if (cur?.cause) queue.push(cur.cause)
+    if (Array.isArray(cur?.errors)) queue.push(...cur.errors.slice(0, 6))
   }
   const raw = causes.filter(Boolean).join(' → ')
   const cause = /aborted due to timeout|The operation was aborted|AbortError/i.test(raw)
     ? `超时 (${Math.round(timeoutMs / 1000)}s 无响应, 实际等待 ${(elapsed / 1000).toFixed(1)}s)`
     : /ETIMEDOUT|Connect Timeout|connect.*timed?out/i.test(raw)
-      ? `连接超时 (TCP 握手无响应, 实际等待 ${(elapsed / 1000).toFixed(1)}s) — 网络丢包或对端防火墙丢包`
+      ? `连接超时 (TCP 握手无响应, 实际等待 ${(elapsed / 1000).toFixed(1)}s) — 网络丢包或对端防火墙丢包 [${raw.slice(0, 200)}]`
       : /ECONNRESET|socket hang up|Undici SocketError/i.test(raw)
         ? `连接被对端重置 (ECONNRESET${causes.length > 1 ? ` [${causes[1].slice(0, 80)}]` : ''})`
         : /ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(raw)
@@ -1725,6 +1727,35 @@ function describeApiError(e, label, startedAt, timeoutMs) {
                 ? `TLS 证书错误 [${causes[1]?.slice(0, 80) || ''}]`
                 : raw.slice(0, 160)
   return `${label}: ${cause}`
+}
+
+/**
+ * mtop/passport 出站请求统一收口: 网络层失败翻译成人话 + 自动快速重试。
+ *
+ * - 失败原因解包: 见 describeApiError (含 AggregateError.errors 展开, 线上实证)。
+ * - 自动重试 1 次 (1.5s 间隔): 网络层失败 = 请求根本没到达平台, 重试零风控风险;
+ *   瞬时抖动 (连接超时/重置) 直接自愈, 消掉"每次启动/保活都偶发 fetch failed"的日常报错。
+ *   只有第 2 次仍失败才向调用方抛出 (带 network 标记, 调用方按需告警)。
+ * - "平台有响应但被拒" (HTTP 到达/业务 ret 错误) 不在本层重试 — 业务层按 verdict 处理。
+ */
+async function fetchWithDiagnosis(url, init, label, timeoutMs = 30_000) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const startedAt = Date.now()
+    try {
+      return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+    } catch (e) {
+      const wrapped = Object.assign(new Error(describeApiError(e, label, startedAt, timeoutMs)), {
+        label,
+        network: true,
+      })
+      if (attempt === 1) {
+        await sleep(1500)
+        continue
+      }
+      throw wrapped
+    }
+  }
+  throw new Error(`${label}: 重试循环异常退出 (理论不可达)`)
 }
 
 async function apiCall(b, url, body, timeoutMs = 30_000) {

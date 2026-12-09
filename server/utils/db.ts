@@ -246,7 +246,9 @@ class SQLiteAdapter implements DatabaseAdapter {
     const rows = await this.all<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )
-    return rows.map((r) => r.name)
+    // Cloudflare D1 内部表 (_cf_KV/_cf_METADATA 等) 用户 SQL 无权访问 (查询报 SQLITE_AUTH,
+    // 线上实证: 统计 _cf_KV 行数失败), 在 JS 层按前缀排除 — 不依赖 LIKE 转义方言
+    return rows.map((r) => r.name).filter((name) => !name.startsWith('_cf_'))
   }
   async listPrimaryKeyColumns(table: string): Promise<string[]> {
     const rows = await this.all<{ name: string; pk: number }>(`PRAGMA table_info(${table})`)
@@ -364,7 +366,8 @@ class D1Adapter implements DatabaseAdapter {
     const rows = await this.all<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )
-    return rows.map((r) => r.name)
+    // 与 SQLiteAdapter 同口径: 排除 Cloudflare D1 内部表 (_cf_%, 用户 SQL 无权访问)
+    return rows.map((r) => r.name).filter((name) => !name.startsWith('_cf_'))
   }
   async listPrimaryKeyColumns(table: string): Promise<string[]> {
     const rows = await this.all<{ name: string; pk: number }>(`PRAGMA table_info(${table})`)

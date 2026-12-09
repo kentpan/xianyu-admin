@@ -7,9 +7,24 @@
  *            D1/MySQL 如实报错并提示改用 sql/json;
  *   - json : { exported_at, driver, tables } envelope (与导入格式同源)。
  *
- * 不走 withApi/ok 信封: 让客户端拿到原始下载流。
+ * 不走 withApi/ok 信封: 让客户端拿到原始下载流。错误响应同样不走 throw (生产模式
+ * Nitro 会把内部错误吞成通用 "Server Error", 线上实证) — 统一 catch 后返回带明确
+ * message 的 JSON 响应体, 前端 useApi.onResponseError 直接透出给用户。
  */
 export default defineEventHandler(async (event) => {
+  try {
+    return await exportTables(event)
+  } catch (e: any) {
+    const status = typeof e?.statusCode === 'number' && e.statusCode >= 400 ? e.statusCode : 500
+    const message = String(e?.message || e || '导出失败')
+    console.error(`[backup-export] 导出失败 (status=${status}): ${message}`)
+    setResponseStatus(event, status)
+    setHeader(event, 'content-type', 'application/json; charset=utf-8')
+    return { error: true, statusCode: status, message }
+  }
+})
+
+async function exportTables(event: any) {
   requireAdmin(event)
   const db = await getDb()
   const q = getQuery(event)
@@ -95,4 +110,4 @@ export default defineEventHandler(async (event) => {
   setHeader(event, 'content-type', 'application/json; charset=utf-8')
   setHeader(event, 'content-disposition', `attachment; filename="xianyu-admin-backup-${stamp}.json"`)
   return { exported_at: new Date().toISOString(), driver: db.driver, tables }
-})
+}

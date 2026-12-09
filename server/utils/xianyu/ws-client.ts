@@ -177,6 +177,67 @@ export function applySetCookies(record: Record<string, string>, setCookieList: s
 }
 
 /**
+ * 把底层 fetch 错误翻译成人话 (与独立代理 describeApiError 同源语义):
+ * Node fetch 网络层失败表面只有 "fetch failed", 真实 errno 藏在 cause 链与
+ * AggregateError.errors[] (Happy Eyeballs 多地址竞速全败, IPv6/IPv4) 里 —
+ * 递归展开后直接显示每个地址的失败原因, 绝不让日志只留一句 fetch failed。
+ */
+function describeFetchError(e: unknown, label: string, startedAt: number, timeoutMs: number): string {
+  const elapsed = Date.now() - startedAt
+  const causes: string[] = []
+  const queue: any[] = [e]
+  for (let i = 0; i < queue.length && queue.length <= 12; i++) {
+    const cur = queue[i]
+    if (!cur) continue
+    causes.push(String(cur?.message || cur))
+    if (cur?.cause) queue.push(cur.cause)
+    if (Array.isArray(cur?.errors)) queue.push(...cur.errors.slice(0, 6))
+  }
+  const raw = causes.filter(Boolean).join(' → ')
+  const cause = /aborted due to timeout|The operation was aborted|AbortError/i.test(raw)
+    ? `超时 (${Math.round(timeoutMs / 1000)}s 无响应, 实际等待 ${(elapsed / 1000).toFixed(1)}s)`
+    : /ETIMEDOUT|Connect Timeout|connect.*timed?out/i.test(raw)
+      ? `连接超时 (TCP 握手无响应, 实际等待 ${(elapsed / 1000).toFixed(1)}s) — 网络丢包或对端防火墙丢包 [${raw.slice(0, 200)}]`
+      : /ECONNRESET|socket hang up|Undici SocketError/i.test(raw)
+        ? `连接被对端重置 (ECONNRESET${causes.length > 1 ? ` [${causes[1].slice(0, 80)}]` : ''})`
+        : /ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(raw)
+          ? `DNS 解析失败 (域名解析不通 [${causes[1]?.slice(0, 80) || raw.slice(0, 80)}])`
+          : /ECONNREFUSED/i.test(raw)
+            ? '连接被拒绝 (端口未监听, 服务没起)'
+            : /EHOSTUNREACH|ENETUNREACH/i.test(raw)
+              ? '网络不可达 (路由不通)'
+              : /CERT|SSL|TLS/i.test(raw)
+                ? `TLS 证书错误 [${causes[1]?.slice(0, 80) || ''}]`
+                : raw.slice(0, 160)
+  return `${label}: ${cause}`
+}
+
+/**
+ * token 链出站请求统一收口 (与独立代理 fetchWithDiagnosis 同源语义):
+ * 网络层失败翻译成人话 + 自动快速重试 1 次 (1.5s 间隔) — 网络层失败 = 请求根本
+ * 没到达平台, 重试零风控风险; 瞬时抖动直接自愈, 第 2 次仍失败才向调用方抛出。
+ */
+async function fetchWithDiagnosis(url: string, init: RequestInit, label: string, timeoutMs = 30_000): Promise<Response> {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const startedAt = Date.now()
+    try {
+      return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+    } catch (e) {
+      const wrapped = Object.assign(new Error(describeFetchError(e, label, startedAt, timeoutMs)), {
+        label,
+        network: true,
+      })
+      if (attempt === 1) {
+        await sleep(1500)
+        continue
+      }
+      throw wrapped
+    }
+  }
+  throw new Error(`${label}: 重试循环异常退出 (理论不可达)`)
+}
+
+/**
  * mtop token 刷新 (与浏览器请求完全同参, 风控关键: sign/头/cookie 一致)。
  * 独立导出: 手动获取 Token 端点在账号无在线客户端时也可直接实调。
  */
@@ -215,12 +276,11 @@ export async function fetchTokenDetailed(
       spm_pre: 'a21ybx.home.sidebar.1.4c053da6vYwnmf',
       log_id: '4c053da6vYwnmf',
     })
-    const res = await fetch(`${TOKEN_API}?${params.toString()}`, {
+    const res = await fetchWithDiagnosis(`${TOKEN_API}?${params.toString()}`, {
       method: 'POST',
       headers: mtopHeaders(useCookie),
       body: new URLSearchParams({ data: dataVal }).toString(),
-      signal: AbortSignal.timeout(30_000),
-    })
+    }, 'token 刷新')
     const json: any = await res.json().catch(() => ({}))
     const ret: string[] = Array.isArray(json?.ret) ? json.ret : []
     // 合并服务端下发的 set-cookie (token 接口会滚动 _m_h5_tk / x5secdata 等, 过期删除指令同步生效) — 保持会话状态新鲜
