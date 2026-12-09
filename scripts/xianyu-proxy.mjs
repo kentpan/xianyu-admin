@@ -836,12 +836,21 @@ async function fetchTokenDetailed(cookieStr, deviceId) {
       spm_pre: 'a21ybx.home.sidebar.1.4c053da6vYwnmf',
       log_id: '4c053da6vYwnmf',
     })
-    const res = await fetch(`${TOKEN_API}?${params.toString()}`, {
-      method: 'POST',
-      headers: mtopHeaders(useCookie),
-      body: new URLSearchParams({ data: dataVal }).toString(),
-      signal: AbortSignal.timeout(30_000),
-    })
+    const tokenUrl = `${TOKEN_API}?${params.toString()}`
+    const startedAt = Date.now()
+    let res
+    try {
+      res = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: mtopHeaders(useCookie),
+        body: new URLSearchParams({ data: dataVal }).toString(),
+        signal: AbortSignal.timeout(30_000),
+      })
+    } catch (e) {
+      // Node fetch 网络层失败表面只有 "fetch failed", 真实 cause (ETIMEDOUT/ECONNRESET/DNS…)
+      // 藏在 e.cause 链里 — 用项目现成的 describeApiError 解包, 不让日志只剩一句 fetch failed
+      throw new Error(describeApiError(e, 'token 刷新', startedAt, 30_000))
+    }
     const json = await res.json().catch(() => ({}))
     const ret = Array.isArray(json?.ret) ? json.ret : []
     const merged = { ...cookies }
@@ -1184,6 +1193,7 @@ class XianyuAccountClient {
     this.riskLadderIndex = 0
     this.lastRiskTripAt = 0
     this.riskStreak = 0
+    this.tokenFailStreak = 0
     this.connectionFailures = 0
     this.generation = 0
     this.lastDownstreamAt = Date.now()
@@ -1191,6 +1201,22 @@ class XianyuAccountClient {
     this.sendChain = Promise.resolve()
     this.sendTimestamps = []
     this.pendingRequests = new Map()
+  }
+
+  /**
+   * 连接代次切换时清空所有按 mid 等待的回执。
+   * 旧连接上的回执随 generation 变化被 receiveLoop 丢弃, 挂起的 Promise 永远等不到,
+   * 只能干等 12s 才超时 — 立即 reject 让发送链快速失败并如实告警。
+   */
+  rejectAllPending(reason) {
+    if (!this.pendingRequests.size) return
+    const pending = [...this.pendingRequests.entries()]
+    this.pendingRequests.clear()
+    for (const [mid, p] of pending) {
+      clearTimeout(p.timer)
+      p.reject(new Error(`${reason} (等待回执 mid=${mid})`))
+    }
+    log(`账号 ${this.cookieId} 连接切换, 已终止 ${pending.length} 个待回执请求: ${reason}`)
   }
 
   getState() {
@@ -1266,8 +1292,9 @@ class XianyuAccountClient {
             else if (task === 'touch') await this.sessionTouch()
             else await this.renewLongLogin()
           }
-        } catch {
-          // 任务体已自兜底, 此处防调度器死亡
+        } catch (e) {
+          // 任务体已自兜底, 此处防调度器死亡 — 但异常必须输出, 不能静默吞掉
+          log(`[告警] 保活任务 ${task} 调度异常 (账号 ${this.cookieId}): ${e?.message || e}`)
         }
         done()
         this.keepAliveActive = null
@@ -1337,6 +1364,7 @@ class XianyuAccountClient {
     // 排空执行器队列 (resolve 挂起的等待者)
     for (const q of this.keepAliveQueue.splice(0)) q.resolve()
     this.generation++
+    this.rejectAllPending('账号停止')
     this.setState('disabled', '已停止')
     try {
       this.ws?.close?.()
@@ -1368,6 +1396,7 @@ class XianyuAccountClient {
 
   async connectOnce() {
     const gen = ++this.generation
+    this.rejectAllPending('连接重建, 旧回执作废')
     this.setState('connecting', '建立连接')
 
     // token 缺失或接近 TTL 上界先刷新 (经执行器串行, 与保活任务零竞态)
@@ -1457,7 +1486,8 @@ class XianyuAccountClient {
           return
         }
         try {
-          const mid = message?.headers?.mid
+          const rawMid = message?.headers?.mid
+          const mid = rawMid === undefined || rawMid === null ? '' : String(rawMid)
           if (mid && this.pendingRequests.has(mid)) {
             const pending = this.pendingRequests.get(mid)
             this.pendingRequests.delete(mid)
@@ -1511,6 +1541,7 @@ class XianyuAccountClient {
       if (verdict === 'ok' && token) {
         this.token = token
         this.lastTokenRefresh = Date.now()
+        this.tokenFailStreak = 0
         this.riskLadderIndex = 0
         this.riskStreak = 0
         if (this.state === 'need_relogin') this.setState('connecting', '登录态恢复')
@@ -1528,7 +1559,10 @@ class XianyuAccountClient {
       }
       log(`账号 ${this.cookieId} token 刷新未成功: ${ret.join('; ') || '空响应'}`)
     } catch (e) {
-      log(`账号 ${this.cookieId} token 刷新异常: ${e?.message}`)
+      // token 刷新异常不直接判死账号 (旧 token 可能仍有效), 但必须完整告警:
+      // 连续失败会让重连时无法续期 token, 是自动回复/发货收发的间接致命诱因
+      this.tokenFailStreak = (this.tokenFailStreak || 0) + 1
+      log(`[告警] 账号 ${this.cookieId} token 刷新异常 (第 ${this.tokenFailStreak} 次连续失败): ${e?.message || e}`)
     }
   }
 
@@ -1975,7 +2009,9 @@ async function executeActions(actions, b) {
     } catch (e) {
       ok = false
       err = String(e?.message || '').slice(0, 300)
-      log(`动作执行失败 (${action.type} → ${action.account}, 后台[${b.index}] 决策): ${err}`)
+      // 消息发送失败必须醒目告警: 买家没收到/发货失败的直接证据, 不能只混在普通日志里
+      log(`[告警] 账号 ${action.account} 会话 ${action.chat_id} 消息发送失败 `
+        + `(${action.type}, 后台[${b.index}] 决策, log_id=${logId}): ${err}`)
     }
     if (logId > 0) {
       executedActions.set(actionKey, { ok, error: err, at: Date.now() })

@@ -12,7 +12,6 @@
  *     (cron 每分钟打一次 /api/admin/backup/cron, 在 H:M:S 落入的那个分钟窗口内执行)。
  */
 import type { DatabaseAdapter } from './db'
-import { DATA_TABLE_WHITELIST, isWhitelistedTable } from './whitelist'
 
 export interface BackupConfig {
   enabled: boolean
@@ -42,30 +41,34 @@ export function parseBackupConfig(settings: Record<string, string>): BackupConfi
   }
 }
 
-/** 解析定时备份的表范围: 'all' → 全部白名单表; 否则按逗号分隔且仅保留白名单内表名。 */
-export function resolveBackupTables(tables: string): string[] {
+/**
+ * 解析定时备份的表范围: 'all' → 数据库元信息枚举出的全部表;
+ * 否则按逗号分隔显式指定 (用于只备份部分表的场景)。
+ * 显式表名必须是当前库真实存在的表, 否则如实报错, 不静默丢弃。
+ */
+export async function resolveBackupTables(db: DatabaseAdapter, tables: string): Promise<string[]> {
+  const all = await db.listTables()
   const t = String(tables || 'all').trim()
-  if (!t || t === 'all') return [...DATA_TABLE_WHITELIST]
-  return t
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => s && isWhitelistedTable(s))
+  if (!t || t === 'all') return all
+  const wanted = t.split(',').map((s) => s.trim()).filter(Boolean)
+  const missing = wanted.filter((name) => !all.includes(name))
+  if (missing.length) throw new Error(`备份表不存在: ${missing.join(', ')} (当前库可用表: ${all.join(', ')})`)
+  return wanted
 }
 
-/** 收集快照数据 (JSON envelope)。 */
+/** 收集快照数据 (JSON envelope)。任一表读取失败即抛错, 绝不用空数组冒充成功备份。 */
 export async function collectSnapshot(db: DatabaseAdapter, tablesParam: string | string[]): Promise<{
   exported_at: string
   driver: string
   tables: Record<string, any[]>
 }> {
-  const wanted = Array.isArray(tablesParam) ? tablesParam : resolveBackupTables(tablesParam)
+  const wanted = Array.isArray(tablesParam) ? tablesParam : await resolveBackupTables(db, tablesParam)
   const tables: Record<string, any[]> = {}
   for (const name of wanted) {
-    if (!isWhitelistedTable(name)) continue
     try {
       tables[name] = await db.all(`SELECT * FROM ${name}`)
-    } catch {
-      tables[name] = []
+    } catch (e: any) {
+      throw new Error(`备份读取表 ${name} 失败: ${e?.message || e}`)
     }
   }
   return { exported_at: new Date().toISOString(), driver: db.driver, tables }
@@ -116,12 +119,10 @@ export async function runBackup(
   return { key, size: new TextEncoder().encode(json).length, storage: store.label, tables: tableNames, rows }
 }
 
-/** 备份后回写 last_run 设置。 */
+/** 备份后回写 last_run 设置。回写失败必须抛出, 否则下次定时任务会误判为未运行而重复备份。 */
 export async function markBackupRan(db: DatabaseAdapter): Promise<void> {
-  await db
-    .run(
-      "UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key_name = 'backup_last_run_at'",
-      [new Date().toISOString()],
-    )
-    .catch(() => {})
+  await db.run(
+    "UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key_name = 'backup_last_run_at'",
+    [new Date().toISOString()],
+  )
 }

@@ -115,7 +115,7 @@
           <div>
             <label class="label">备份表范围</label>
             <select v-model="schedForm.tables" class="input">
-              <option value="all">全部白名单表</option>
+              <option value="all">全部表 (全量备份)</option>
               <option v-if="schedForm.tables !== 'all'" :value="schedForm.tables">自定义: {{ schedForm.tables }}</option>
             </select>
           </div>
@@ -273,6 +273,7 @@ function toggleAll(e: Event) {
 function selectAll() {
   selectedTables.value = tables.value.map((t) => t.name)
 }
+
 function toggleTable(name: string) {
   selectedTables.value = selectedTables.value.includes(name)
     ? selectedTables.value.filter((n) => n !== name)

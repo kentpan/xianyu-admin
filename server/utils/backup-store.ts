@@ -221,8 +221,9 @@ export async function getBackupStore(event?: any): Promise<BackupStore> {
     const db = await getDb()
     const st = await getStorageSettings(db)
     if (st.s3Config) return settingsStore(st.s3Config, st.driver)
-  } catch {
-    // 库不可用 (极端场景) → 继续走绑定/本地链路
+  } catch (e: any) {
+    // 库不可用 (极端场景) → 继续走绑定/本地链路, 但必须留下错误输出, 不静默
+    console.warn(`[backup-store] 读取存储配置失败, 降级到绑定/本地存储: ${e?.message || e}`)
   }
   // 2. Cloudflare R2 平台绑定 (零配置)
   const r2 = r2FromEvent(event)

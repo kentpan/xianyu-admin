@@ -5,50 +5,58 @@
  * 共用同一套按表 PK upsert 语义, 绝不做第二套解析。
  */
 import type { DatabaseAdapter } from './db'
-import { isWhitelistedTable, pkOf } from './whitelist'
 
 export type RestoreReport = Record<string, { inserted: number; updated: number; skipped: number }>
 
-/** 导入一个 tables 对象 (按表 PK upsert; 非白名单表跳过)。 */
+/**
+ * 导入一个 tables 对象 (全量表, 按数据库真实主键 upsert, 支持复合主键)。
+ * 表不存在 / 主键探测失败 / 行写入失败均如实抛错, 不静默跳过。
+ */
 export async function restoreTables(db: DatabaseAdapter, incoming: Record<string, any[]>): Promise<RestoreReport> {
   if (!incoming || typeof incoming !== 'object') {
     throw new Error('备份格式错误：缺少 tables 对象')
   }
+  const allTables = await db.listTables()
   const report: RestoreReport = {}
   await db.transaction(async () => {
     for (const [table, rows] of Object.entries(incoming)) {
-      if (!isWhitelistedTable(table)) continue
-      if (!Array.isArray(rows)) continue
+      if (!allTables.includes(table)) {
+        throw new Error(`备份导入失败: 表 ${table} 在当前数据库不存在`)
+      }
+      if (!Array.isArray(rows)) {
+        throw new Error(`备份导入失败: 表 ${table} 的数据不是数组`)
+      }
       let inserted = 0
       let updated = 0
       let skipped = 0
-      const pk = pkOf(table)
+      const pkCols = await db.listPrimaryKeyColumns(table)
       for (const row of rows) {
-        if (!row || typeof row !== 'object') { skipped++; continue }
+        if (!row || typeof row !== 'object') {
+          throw new Error(`备份导入失败: 表 ${table} 存在非法行 (非对象)`)
+        }
         const cols = Object.keys(row)
-        if (!cols.length) { skipped++; continue }
-        // Try upsert if PK is in the row
-        if (row[pk] !== undefined) {
-          const existing = await db.get(`SELECT ${pk} FROM ${table} WHERE ${pk} = ?`, [row[pk]])
+        if (!cols.length) {
+          throw new Error(`备份导入失败: 表 ${table} 存在空行`)
+        }
+        // 主键列齐全才走 upsert; 缺任一主键列则如实报错 (不能用无主键 INSERT 静默造重复行)
+        const hasPk = pkCols.length > 0 && pkCols.every((c) => row[c] !== undefined)
+        if (hasPk) {
+          const where = pkCols.map((c) => `${c} = ?`).join(' AND ')
+          const pkVals = pkCols.map((c) => row[c])
+          const existing = await db.get(`SELECT ${pkCols.join(', ')} FROM ${table} WHERE ${where}`, pkVals)
           if (existing) {
-            const setClause = cols.filter((c) => c !== pk).map((c) => `${c} = ?`).join(', ')
-            const setVals = cols.filter((c) => c !== pk).map((c) => row[c])
-            if (setClause) {
-              await db.run(`UPDATE ${table} SET ${setClause} WHERE ${pk} = ?`, [...setVals, row[pk]])
-              updated++
-            } else { skipped++ }
+            const setCols = cols.filter((c) => !pkCols.includes(c))
+            if (!setCols.length) { skipped++; continue }
+            const setClause = setCols.map((c) => `${c} = ?`).join(', ')
+            await db.run(`UPDATE ${table} SET ${setClause} WHERE ${where}`, [...setCols.map((c) => row[c]), ...pkVals])
+            updated++
             continue
           }
         }
-        // Otherwise insert
         const placeholders = cols.map(() => '?').join(', ')
         const vals = cols.map((c) => row[c])
-        try {
-          await db.run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`, vals)
-          inserted++
-        } catch {
-          skipped++
-        }
+        await db.run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`, vals)
+        inserted++
       }
       report[table] = { inserted, updated, skipped }
     }

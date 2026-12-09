@@ -434,7 +434,14 @@ async function executeActions(actions: EngineAction[]): Promise<void> {
       }
       await markActionResult(action, true, '')
     } catch (e: any) {
-      console.log(`[xianyu-engine] 动作执行失败 (${action.type} → ${action.account}): ${e?.message}`)
+      // 自动回复/自动发货发送失败必须醒目告警 — 这是"买家没收到"的直接证据,
+      // 决策日志里 send_status=failed 只有主动查才能看到, 控制台告警让问题即时暴露。
+      const isDelivery = (action as any).msg_source === 'delivery'
+      console.error(
+        `[${isDelivery ? '发货告警' : '回复告警'}] 账号 ${action.account} 会话 ${action.chat_id} `
+        + `${isDelivery ? '自动发货' : '自动回复'}发送失败 (${action.type}, 策略=${(action as any).msg_source || '-'}, `
+        + `log_id=${(action as any).log_id || '-'}): ${e?.message || e}`,
+      )
       await markActionResult(action, false, String(e?.message || '').slice(0, 300))
     }
   }
@@ -475,15 +482,24 @@ export function getAccountClient(cookieId: string): XianyuAccountClient | null {
 /** 内置引擎发送结果回写: 按决策日志 id 精确更新, 不再猜“该账号最新一条”。 */
 async function markActionResult(action: EngineAction, sent: boolean, error: string): Promise<void> {
   const logId = Number((action as { log_id?: number }).log_id || 0)
-  if (!logId) return
-  const db = await getDb().catch(() => null)
-  if (!db) return
-  await db
-    .run(
+  if (!logId) {
+    console.error(`[xianyu-engine] 动作结果回写失败: 决策日志 id 缺失 (动作 ${action.type} → ${action.account}), 发送状态 ${sent ? 'success' : 'failed'} 无法落库`)
+    return
+  }
+  const db = await getDb()
+  try {
+    await db.run(
       'UPDATE auto_reply_logs SET send_status = ?, error_message = ? WHERE id = ?',
       [sent ? 'success' : 'failed', sent ? null : error, logId],
     )
-    .catch(() => {})
+  } catch (e: any) {
+    // 回写失败不能向上抛: 成功路径抛错会掉进 executeActions 的 catch, 把已发送动作错标 failed。
+    // 但必须完整输出错误与上下文, 绝不静默吞掉 (决策日志 id 已进日志, 可人工定位补写)。
+    console.error(
+      `[xianyu-engine] 决策日志发送状态回写失败 (log_id=${logId}, account=${action.account}, `
+      + `目标状态=${sent ? 'success' : 'failed'}, error=${error || '-'}): ${e?.message || e}`,
+    )
+  }
 }
 
 /* ---------------------------------- 引擎健康探测 ---------------------------------- */

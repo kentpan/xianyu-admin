@@ -43,6 +43,10 @@ export interface DatabaseAdapter {
   run(sql: string, params?: any[]): Promise<{ changes: number; lastInsertId: number | string }>
   exec(sql: string): Promise<void>
   transaction<T>(fn: () => Promise<T>): Promise<T>
+  /** 枚举当前库全部业务表名 (排除驱动内部表), 全量备份/表结构探测统一走此入口。 */
+  listTables(): Promise<string[]>
+  /** 读取表主键列 (复合主键按声明顺序返回), 备份导入 upsert 依赖此真实元信息而非硬编码。 */
+  listPrimaryKeyColumns(table: string): Promise<string[]>
   close?(): Promise<void>
 }
 
@@ -238,6 +242,16 @@ class SQLiteAdapter implements DatabaseAdapter {
       throw e
     }
   }
+  async listTables(): Promise<string[]> {
+    const rows = await this.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    return rows.map((r) => r.name)
+  }
+  async listPrimaryKeyColumns(table: string): Promise<string[]> {
+    const rows = await this.all<{ name: string; pk: number }>(`PRAGMA table_info(${table})`)
+    return rows.filter((r) => Number(r.pk) > 0).sort((a, b) => a.pk - b.pk).map((r) => r.name)
+  }
   async close() {
     this.conn.close()
   }
@@ -276,6 +290,23 @@ class MySQLAdapter implements DatabaseAdapter {
       await this.conn.rollback()
       throw e
     }
+  }
+  async listTables(): Promise<string[]> {
+    const rows = await this.all<{ table_name: string }>(
+      'SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name',
+    )
+    return rows.map((r) => r.table_name)
+  }
+  async listPrimaryKeyColumns(table: string): Promise<string[]> {
+    const rows = await this.all<{ column_name: string }>(
+      `SELECT k.column_name FROM information_schema.table_constraints t
+       JOIN information_schema.key_column_usage k
+         ON t.constraint_name = k.constraint_name AND t.table_schema = k.table_schema
+       WHERE t.table_schema = DATABASE() AND t.table_name = ? AND t.constraint_type = 'PRIMARY KEY'
+       ORDER BY k.ordinal_position`,
+      [table],
+    )
+    return rows.map((r) => r.column_name)
   }
   async close() {
     await this.conn.end()
@@ -328,6 +359,16 @@ class D1Adapter implements DatabaseAdapter {
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     // D1 batch is non-interactive; emulate best-effort (no nested tx)
     return fn()
+  }
+  async listTables(): Promise<string[]> {
+    const rows = await this.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    return rows.map((r) => r.name)
+  }
+  async listPrimaryKeyColumns(table: string): Promise<string[]> {
+    const rows = await this.all<{ name: string; pk: number }>(`PRAGMA table_info(${table})`)
+    return rows.filter((r) => Number(r.pk) > 0).sort((a, b) => a.pk - b.pk).map((r) => r.name)
   }
 }
 
@@ -406,5 +447,12 @@ class MemoryAdapter implements DatabaseAdapter {
   async exec(_sql: string): Promise<void> {}
   async transaction<T>(fn: () => Promise<T>): Promise<T> {
     return fn()
+  }
+  async listTables(): Promise<string[]> {
+    return [...this.tables.keys()]
+  }
+  async listPrimaryKeyColumns(_table: string): Promise<string[]> {
+    // memory 驱动无真实主键元信息, 导入走 plain INSERT 路径 (演示用途)
+    return []
   }
 }

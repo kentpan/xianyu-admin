@@ -502,6 +502,22 @@ export class XianyuAccountClient {
     this.deviceId = opts.deviceId || generateDeviceId(this.myId)
   }
 
+  /**
+   * 连接代次切换时清空所有按 mid 等待的回执 (与代理 xianyu-proxy.mjs 同源)。
+   * 旧连接的回执随 generation 变化被 receiveLoop 丢弃, 挂起的 Promise 永远等不到,
+   * 只能干等 12s 才超时 — 立即 reject 让发送链快速失败并如实告警。
+   */
+  private rejectAllPending(reason: string): void {
+    if (!this.pendingRequests.size) return
+    const pending = [...this.pendingRequests.entries()]
+    this.pendingRequests.clear()
+    for (const [mid, p] of pending) {
+      clearTimeout(p.timer)
+      p.reject(new Error(`${reason} (等待回执 mid=${mid})`))
+    }
+    logWarn(`[${this.cookieId}] 连接切换, 已终止 ${pending.length} 个待回执请求: ${reason}`)
+  }
+
   getDeviceId(): string {
     return this.deviceId
   }
@@ -602,6 +618,7 @@ export class XianyuAccountClient {
     // 排空执行器队列 (resolve 挂起的等待者, 如 connectOnce 的 token 任务)
     for (const q of this.keepAliveQueue.splice(0)) q.resolve()
     this.generation++
+    this.rejectAllPending('账号停止')
     this.setState('disabled', '已停止')
     try {
       this.ws?.close?.()
@@ -649,6 +666,7 @@ export class XianyuAccountClient {
 
   private async connectOnce(): Promise<void> {
     const gen = ++this.generation
+    this.rejectAllPending('连接重建, 旧回执作废')
     this.setState('connecting', '建立连接')
 
     // token 缺失或接近 TTL 上界先刷新 (经执行器串行, 与保活任务零竞态)
@@ -744,7 +762,8 @@ export class XianyuAccountClient {
         }
         // 请求-响应按 mid 配对 (getState/会话列表等协议请求的回包)
         try {
-          const mid = message?.headers?.mid
+          const rawMid = message?.headers?.mid
+          const mid = rawMid === undefined || rawMid === null ? '' : String(rawMid)
           if (mid && this.pendingRequests.has(mid)) {
             const pending = this.pendingRequests.get(mid)!
             this.pendingRequests.delete(mid)

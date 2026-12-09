@@ -21,7 +21,10 @@ export default defineEventHandler(
     try {
       const st = await getStorageSettings(db)
       storageSettings = { driver: st.driver, configured: !!st.s3Config, missing: st.missing, cdn_base_url: st.cdnBaseUrl }
-    } catch {}
+    } catch (e: any) {
+      console.warn(`[backup-config] 读取 S3 存储配置失败: ${e?.message || e}`)
+      storageError = String(e?.message || e)
+    }
     try {
       const store = await getBackupStore(event)
       storage = store.label

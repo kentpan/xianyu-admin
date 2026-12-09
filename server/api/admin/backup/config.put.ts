@@ -28,10 +28,11 @@ export default defineEventHandler(
       const t = String(body.tables).trim() || 'all'
       if (t !== 'all') {
         const names = t.split(',').map((s) => s.trim()).filter(Boolean)
-        for (const n of names) {
-          if (!isWhitelistedTable(n)) throw new ApiError(400, `表不在白名单内: ${n}`)
-        }
         if (!names.length) throw new ApiError(400, '表范围不能为空')
+        const allTables = await db.listTables()
+        for (const n of names) {
+          if (!allTables.includes(n)) throw new ApiError(400, `表不存在: ${n}`)
+        }
       }
       updates.push(['backup_tables', t])
     }
@@ -42,17 +43,23 @@ export default defineEventHandler(
     if (!updates.length) throw new ApiError(400, '没有需要更新的配置')
 
     for (const [key, value] of updates) {
-      await db
-        .run(
+      try {
+        await db.run(
           'UPDATE system_settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key_name = ?',
           [value, key],
         )
-        .catch(async () => {
+      } catch (updateErr: any) {
+        // UPDATE 失败多为该 key 尚不存在 → 回退 INSERT; 两条路径的失败都必须完整输出
+        console.warn(`[backup-config] 更新设置 ${key} 失败, 回退插入: ${updateErr?.message || updateErr}`)
+        try {
           await db.run(
             'INSERT INTO system_settings (key_name, value, description) VALUES (?, ?, ?)',
             [key, value, '备份管理配置'],
-          ).catch(() => {})
-        })
+          )
+        } catch (insertErr: any) {
+          throw new Error(`备份配置 ${key} 写入失败 (UPDATE 与 INSERT 均失败): ${insertErr?.message || insertErr}`)
+        }
+      }
     }
 
     const rows = await db.all<{ key_name: string; value: string }>(

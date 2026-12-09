@@ -303,7 +303,7 @@ export default defineEventHandler(
               .get<{ actions_json: string }>('SELECT actions_json FROM engine_event_dedup WHERE event_id = ?', [eventId])
               .catch(() => null)
             if (seen?.actions_json) {
-              actions.push(...parseActions(seen.actions_json))
+              actions.push(...(await filterUndeliveredActions(db, parseActions(seen.actions_json))))
               continue
             }
             if (seen) {
@@ -326,7 +326,7 @@ export default defineEventHandler(
             .get<{ actions_json: string }>('SELECT actions_json FROM engine_event_dedup WHERE event_id = ?', [eventId])
             .catch(() => null)
           if (seen) {
-            actions.push(...parseActions(seen.actions_json))
+            actions.push(...(await filterUndeliveredActions(db, parseActions(seen.actions_json))))
             continue
           }
         }
@@ -527,7 +527,7 @@ async function pullDecisionActions(
       continue
     }
     if (row.actions_json) {
-      actions.push(...parseActions(row.actions_json))
+      actions.push(...(await filterUndeliveredActions(db, parseActions(row.actions_json))))
       continue
     }
     const created = Date.parse(String(row.created_at || '').includes('T') || String(row.created_at || '').includes('Z')
@@ -552,6 +552,38 @@ function parseActions(json: string): EngineAction[] {
   } catch {
     return []
   }
+}
+
+/**
+ * dedup 重放动作前的投递状态过滤 (重复发送根治, v2.4.1)。
+ *
+ * 根因: 固化的 actions_json 会被原样重放 (代理重启丢内存防重 + WS 重连 sync 重推
+ * 同 event_id 事件 / 拉取重试) — 代理侧 executedActions 是进程内存, 重启即失效,
+ * 重放直接二次执行 → 买家收到第 2 条发货/回复消息 (2026-12-09 线上实证)。
+ * markDelivered 在动作首次投递时已把决策日志 send_status 置 'sent' (回报后
+ * success/failed) — 重放时只有仍为 'pending' (从未投递过) 的动作才返回,
+ * 已投递的一律跳过。发送失败的补发不靠重放 (买家重发/付款卡片重推自愈)。
+ * 无 log_id 的动作无投递状态可查, 保守放行 (维持现状语义)。
+ */
+async function filterUndeliveredActions(
+  db: Awaited<ReturnType<typeof getDb>>,
+  actions: EngineAction[],
+): Promise<EngineAction[]> {
+  if (!actions.length) return actions
+  const logIds = [...new Set(actions.map((a) => Number((a as { log_id?: number }).log_id || 0)).filter((v) => v > 0))]
+  if (!logIds.length) return actions
+  const rows = await db
+    .all<{ id: number; send_status: string }>(
+      `SELECT id, send_status FROM auto_reply_logs WHERE id IN (${logIds.map(() => '?').join(',')})`,
+      logIds,
+    )
+    .catch(() => [] as { id: number; send_status: string }[])
+  const statusMap = new Map(rows.map((r) => [Number(r.id), String(r.send_status || '')]))
+  return actions.filter((a) => {
+    const id = Number((a as { log_id?: number }).log_id || 0)
+    if (!id) return true
+    return statusMap.get(id) === 'pending'
+  })
 }
 
 /** 后台任务挂载: CF Workers 用 waitUntil 保活 (响应返回后继续执行), Node 直接执行 */

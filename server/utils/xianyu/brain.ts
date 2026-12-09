@@ -146,15 +146,23 @@ async function emitReplyActions(
   // 相同回复静默 (v2.1.5): 上一条已发出的自动回复与本次内容相同 → 跳过不重复回复。
   // 覆盖关键词回复 / AI 回复 / 指定商品回复 / 默认回复全部链路 (买家重复发同一关键词只回一次,
   // 换话题即恢复回复); 决策日志落 duplicate_reply 可追溯。
-  // 发送失败的行不参与静默 (v2.4.0): 发送失败后买家重发同一问题应重新回复,
-  // 否则一条发送失败的回复会把后续所有相同回复全部静默, 买家永远收不到。
+  // 静默只认「已确认送达 / 正在发送」两种状态 (v2.4.1):
+  //   - success = 平台回执确认送达 → 静默 (正常链路, 与原行为一致);
+  //   - pending/sent 且 3 分钟内 = 发送正在进行 (人化延迟+限速+回执等待最坏 ~75s) → 静默,
+  //     防止发送窗口内买家重发被重复回复; 超过 3 分钟仍停留 = 状态卡死 (回报丢失等)
+  //     → 重新回复, 修复旧判定 COALESCE(send_status,'') != 'failed' 把卡死行当"已发送"
+  //     导致后续相同回复被永远静默、买家重发同问题永远收不到的致命缺陷;
+  //   - failed / unknown / 超窗 → 重新回复 (失败补发 v2.4.0 原有语义)。
+  // 自动发货不走此判断 (deliverOnPaymentCard 独立入口, 防重靠四层机制), 零影响。
+  // 注: 时间比较沿用项目既有 SQLite 方言 (与 im-store.findRecentEngineSent 同风格)。
   const pendingText = String(fields.reply_text || '').trim()
   if (pendingText) {
     const lastSent = await db
       .get<{ reply_text: string }>(
         `SELECT reply_text FROM auto_reply_logs
          WHERE cookie_id = ? AND chat_id = ? AND decision_reason = 'reply_sent' AND reply_text != ''
-           AND COALESCE(send_status, '') != 'failed'
+           AND (send_status = 'success'
+             OR (send_status IN ('pending', 'sent') AND created_at >= datetime('now', '-3 minutes')))
          ORDER BY id DESC LIMIT 1`,
         [cookieId, msg.chatId],
       )
@@ -2346,8 +2354,8 @@ async function addLog(
   opts: BrainOptions,
   fields: Record<string, string>,
 ): Promise<number> {
-  const r = await db
-    .run(
+  try {
+    const r = await db.run(
       `INSERT INTO auto_reply_logs
        (cookie_id, chat_id, item_id, sender_user_id, sender_user_name, source_message,
         process_status, decision_reason, reply_strategy, matched_keyword, reply_text, error_message, send_status, is_test)
@@ -2369,8 +2377,16 @@ async function addLog(
         opts.isTest ? 1 : 0,
       ],
     )
-    .catch(() => null)
-  return r ? Number(r.lastInsertId) : 0
+    return Number(r.lastInsertId)
+  } catch (e: any) {
+    // 日志写入失败不中断回复主链路 (否则买家消息没回复), 但必须完整输出错误与上下文, 绝不静默。
+    // 返回 0 → markActionResult 会检测到 id 缺失并输出回写失败日志, 全链路可追溯。
+    console.error(
+      `[xianyu-engine] 决策日志写入失败 (account=${cookieId}, chat=${msg.chatId}, `
+      + `decision=${fields.decision_reason}, strategy=${fields.reply_strategy}): ${e?.message || e}`,
+    )
+    return 0
+  }
 }
 
 function sleep(ms: number): Promise<void> {

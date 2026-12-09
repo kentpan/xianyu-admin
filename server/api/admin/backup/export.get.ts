@@ -1,7 +1,7 @@
 /**
- * GET /api/admin/backup/export — 导出白名单表数据为 sql / db / json 下载。
+ * GET /api/admin/backup/export — 导出全库表数据为 sql / db / json 下载。
  *
- * Query: tables=cookies,orders (缺省=全部白名单表) & format=sql|db|json
+ * Query: tables=cookies,orders (缺省=数据库元信息枚举出的全部表) & format=sql|db|json
  *   - sql  : 每表 DELETE + INSERT 语句 (逐行 VALUES, 单引号转义), 可用 sqlite3/mysql 直接执行;
  *   - db   : SQLite 快照文件 (VACUUM INTO 产出一致性强快照); 仅 sqlite 驱动支持,
  *            D1/MySQL 如实报错并提示改用 sql/json;
@@ -16,10 +16,13 @@ export default defineEventHandler(async (event) => {
   const format = String(q.format || 'json').toLowerCase()
   const tablesParam = String(q.tables || '').trim()
 
+  const allTables = await db.listTables()
   const wanted = tablesParam && tablesParam !== 'all'
-    ? tablesParam.split(',').map((s) => s.trim()).filter((s) => s && isWhitelistedTable(s))
-    : [...DATA_TABLE_WHITELIST]
-  if (!wanted.length) throw new ApiError(400, '未选择任何可导出的表')
+    ? tablesParam.split(',').map((s) => s.trim()).filter(Boolean)
+    : allTables
+  const missing = wanted.filter((name) => !allTables.includes(name))
+  if (missing.length) throw new ApiError(400, `导出表不存在: ${missing.join(', ')}`)
+  if (!wanted.length) throw new ApiError(400, '数据库中没有可导出的表')
 
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
 
@@ -58,8 +61,8 @@ export default defineEventHandler(async (event) => {
       try {
         rows = await db.all(`SELECT * FROM ${table}`)
         if (rows.length) cols = Object.keys(rows[0])
-      } catch {
-        rows = []
+      } catch (e: any) {
+        throw new Error(`导出表 ${table} 失败: ${e?.message || e}`)
       }
       lines.push(`-- ===== table: ${table} (${rows.length} rows) =====`)
       lines.push(`DELETE FROM ${table};`)
@@ -85,8 +88,8 @@ export default defineEventHandler(async (event) => {
   for (const name of wanted) {
     try {
       tables[name] = await db.all(`SELECT * FROM ${name}`)
-    } catch {
-      tables[name] = []
+    } catch (e: any) {
+      throw new Error(`导出表 ${name} 失败: ${e?.message || e}`)
     }
   }
   setHeader(event, 'content-type', 'application/json; charset=utf-8')
