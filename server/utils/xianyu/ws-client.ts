@@ -88,6 +88,14 @@ const RISK_LADDER_WINDOW_MS = 30 * 60 * 1000
 /** token TTL 上界 (仅用于重连时判断是否需要刷新, 常规滚动由 3min 任务完成)。 */
 const TOKEN_REFRESH_MS = 3600 * 1000
 
+/* ── 回执-重建互避让 (v2.4.1): 重建前排空待回执, 发送前等待重建完成 ── */
+/** 重建前待回执排空上限: 略大于 20s 回执超时, 让回执按自身回包或超时自然清账, 不立即作废。 */
+const RECEIPT_DRAIN_TIMEOUT_MS = 25_000
+/** 待回执排空后, 重建前的沉降间隔。 */
+const REBUILD_SETTLE_DELAY_MS = 2_000
+/** 发送等待连接重建的上限 (覆盖常见指数退避区间, 超出如实失败, 不无限阻塞发送队列)。 */
+const SEND_WAIT_REBUILD_TIMEOUT_MS = 90_000
+
 /**
  * ── 凭证保活三层模型 (v2.3.6 联网查证定性, v2.3.11 统一执行器落地) ──
  * 闲鱼登录态由三层独立凭证构成, 缺一层就在该层寿命到期时死:
@@ -565,7 +573,7 @@ export class XianyuAccountClient {
   /**
    * 连接代次切换时清空所有按 mid 等待的回执 (与代理 xianyu-proxy.mjs 同源)。
    * 旧连接的回执随 generation 变化被 receiveLoop 丢弃, 挂起的 Promise 永远等不到,
-   * 只能干等 12s 才超时 — 立即 reject 让发送链快速失败并如实告警。
+   * 只能干等 20s 才超时 — 立即 reject 让发送链快速失败并如实告警。
    */
   private rejectAllPending(reason: string): void {
     if (!this.pendingRequests.size) return
@@ -725,6 +733,25 @@ export class XianyuAccountClient {
   }
 
   private async connectOnce(): Promise<void> {
+    // 回执-重建互避让 (v2.4.1): 仍有按 mid 等待回执的请求时不立即作废 — 让其等
+    // 自身回包或 20s 超时自然结束 (帧已写出的消息不再被误标「连接重建失败」),
+    // 排空后短暂沉降再重建。stop()/风控冷却不受影响 (stopped 即退出循环)。
+    if (!this.stopped && this.pendingRequests.size > 0) {
+      logWarn(
+        `[${this.cookieId}] 检测到 ${this.pendingRequests.size} 个待回执请求, 连接重建暂缓 `
+        + `(等待回执完成, 上限 ${Math.round(RECEIPT_DRAIN_TIMEOUT_MS / 1000)}s)`,
+      )
+      const drainStart = Date.now()
+      while (!this.stopped && this.pendingRequests.size > 0 && Date.now() - drainStart < RECEIPT_DRAIN_TIMEOUT_MS) {
+        await sleep(500)
+      }
+      logWarn(
+        this.pendingRequests.size > 0
+          ? `[${this.cookieId}] 回执排空等待超时, 剩余 ${this.pendingRequests.size} 个请求随重建作废`
+          : `[${this.cookieId}] 待回执请求已全部完成, ${Math.round(REBUILD_SETTLE_DELAY_MS / 1000)}s 后重建连接`,
+      )
+      if (!this.stopped) await sleep(REBUILD_SETTLE_DELAY_MS)
+    }
     const gen = ++this.generation
     this.rejectAllPending('连接重建, 旧回执作废')
     this.setState('connecting', '建立连接')
@@ -1079,8 +1106,10 @@ export class XianyuAccountClient {
       }
       // 人化随机间隔 0.8~2.5s
       await sleep(800 + Math.floor(Math.random() * 1700))
-      const ws = this.ws
-      if (!ws || ws.readyState !== 1) throw new Error('连接未就绪, 发送取消')
+      // 连接重建避让 (v2.4.1): 重建中/未就绪时等待重建完成再发出 (不再直接取消),
+      // 消灭「帧写进将死/未就绪连接 → 回执必失败」的窗口
+      const ws = await this.waitForRebuildFree()
+      if (!ws) throw new Error('连接未就绪, 发送取消 (等待连接重建完成超时)')
       this.sendTimestamps.push(Date.now())
       if (!mid) {
         // 无 mid 的帧无法配对回执, 直发 (理论不发生, 保底不阻断)
@@ -1090,8 +1119,8 @@ export class XianyuAccountClient {
       const resp = await new Promise<any>((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pendingRequests.delete(mid)
-          reject(new Error('发送回执超时 (12s 内平台未响应, 消息很可能未送达)'))
-        }, 12_000)
+          reject(new Error('发送回执超时 (20s 内平台未响应, 消息很可能未送达)'))
+        }, 20_000)
         this.pendingRequests.set(mid, { resolve, reject, timer })
         try {
           ws.send(frame)
@@ -1116,6 +1145,43 @@ export class XianyuAccountClient {
 
   sendImage(chatId: string, toUserId: string, imageUrl: string, width = 800, height = 600, delayMs = 0): Promise<void> {
     return this.sendChatFrame(buildSendImageMsg(chatId, toUserId, this.myId, imageUrl, width, height), delayMs)
+  }
+
+  /**
+   * 发送前连接重建避让 (v2.4.1): 重建中 (connecting/reconnecting) 或连接未就绪时,
+   * 等待重建完成后再发出; 重建完成后人化延迟 1~3s 再发, 节拍与人化队列语义不变。
+   * 连接健康 (listening 且 socket 就绪) 时零等待直接返回, 不影响正常发送链路。
+   * 不可恢复状态 (风控冷却/需重登/已停止) 快速失败, 不空等不阻塞决策主链路。
+   */
+  private async waitForRebuildFree(): Promise<any> {
+    const start = Date.now()
+    let noted = false
+    for (;;) {
+      if (this.stopped) return null
+      const ws = this.ws
+      const rebuilding =
+        this.state === 'connecting' ||
+        this.state === 'reconnecting' ||
+        !ws ||
+        ws.readyState !== 1
+      if (!rebuilding) {
+        if (noted) {
+          logWarn(`[${this.cookieId}] 连接重建完成, 人化延迟后继续发送`)
+          await sleep(1000 + Math.floor(Math.random() * 2000))
+        }
+        return ws
+      }
+      if (this.state === 'risk_cooldown' || this.state === 'need_relogin' || this.state === 'disabled') return null
+      if (!noted) {
+        noted = true
+        logWarn(
+          `[${this.cookieId}] 发送暂缓: 检测到连接重建中 (state=${this.state}), `
+          + `等待重建完成后发送 (上限 ${Math.round(SEND_WAIT_REBUILD_TIMEOUT_MS / 1000)}s)`,
+        )
+      }
+      if (Date.now() - start > SEND_WAIT_REBUILD_TIMEOUT_MS) return null
+      await sleep(500)
+    }
   }
 
   /* ---------------------------- WS 协议请求-响应 ---------------------------- */
