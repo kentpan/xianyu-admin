@@ -86,6 +86,13 @@ import { fileURLToPath } from 'node:url'
 // 的日常报错根因。ipv4first 让 IPv4 排第一被优先连接 (成功即用), IPv6 竞速拖累消除。
 // 单用途独立进程, 全局设置无副作用; 实际失败形式以部署后 describeApiError 解包日志为准。
 dns.setDefaultResultOrder('ipv4first')
+// Happy Eyeballs 每地址尝试窗口放宽 (2026-12-17, 0.3s ETIMEDOUT 根因):
+// autoSelectFamily 默认每地址只试 250ms — IPv4 握手慢于 250ms 即被主动砍掉
+// (报 connect ETIMEDOUT) 换下一个地址, 与无路由 IPv6 的立即 ENETUNREACH 汇成
+// 0.3s AggregateError; ipv4first 只排顺序, 救不了被窗口误杀的 IPv4。
+// 放宽到 3s: 握手成功立即返回不受影响, 只给慢链路留足窗口, 总超时仍由各请求
+// AbortSignal 把关。
+net.setDefaultAutoSelectFamilyAttemptTimeout(3000)
 
 /* --------------------------------- 日志基础设施 (v2.2.0 面板依赖) ---------------------------------
  * console 之外同步双写: ① 脚本同目录 xianyu-proxy.log (5MB 轮转为 .log.1, 跨进程重启留存);

@@ -11,6 +11,7 @@
  *   4. 风控挑战 (FAIL_SYS_USER_VALIDATE/RGV587) → 冷却阶梯 5/10/20/30 分钟, 冷却期零请求
  *   5. 发送人化队列 — 随机间隔 0.8~2.5s, 滑动窗口限速 12 条/分钟, 每条消息必 ack
  */
+import net from 'node:net'
 import { parseLosslessJson } from './lossless-json'
 import { resolveChromeUA } from './chrome-ua'
 import {
@@ -50,6 +51,16 @@ export type AccountState =
   | 'need_relogin'
   | 'error'
   | 'disabled'
+
+/* 出站连接 Happy Eyeballs 每地址尝试窗口放宽 (与独立代理 xianyu-proxy.mjs 同源):
+ * Node undici autoSelectFamily 默认每地址只试 250ms — IPv4 握手慢于 250ms 即被
+ * 主动砍掉 (connect ETIMEDOUT) 换下一个地址, 与无路由 IPv6 的立即 ENETUNREACH
+ * 汇成 0.3s AggregateError (token 刷新偶发「连接超时, 实际等待 0.3s」的根因)。
+ * 放宽到 3s: 握手成功立即返回不受影响, 只给慢链路留足窗口, 总超时仍由各请求
+ * AbortSignal 把关。typeof 守卫: Cloudflare/unenv 等无 net 实现的环境跳过。 */
+if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+  net.setDefaultAutoSelectFamilyAttemptTimeout(3000)
+}
 
 /** 手动获取 IM token 的真实结果 (用户在界面主动触发)。 */
 export interface ManualTokenOutcome {
