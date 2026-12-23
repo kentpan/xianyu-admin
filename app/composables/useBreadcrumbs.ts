@@ -26,9 +26,11 @@ export function useBreadcrumbs() {
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i]
       acc += '/' + seg
-      const meta = LABEL_MAP[acc]
-      // Handle dynamic params (e.g. /admin/users/123 → treat last seg as detail)
       const isLast = i === segs.length - 1
+      // Non-menu sub-pages (e.g. /monitor/results) declare their own label via definePageMeta({ title })
+      const meta = LABEL_MAP[acc]
+        ?? (isLast && typeof route.meta.title === 'string' && route.meta.title ? { label: route.meta.title } : undefined)
+      // Handle dynamic params (e.g. /admin/users/123 → treat last seg as detail)
       const nextSeg = segs[i + 1]
 
       if (meta) {

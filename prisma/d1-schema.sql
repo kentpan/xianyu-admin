@@ -584,6 +584,109 @@ CREATE TABLE IF NOT EXISTS message_notifications (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, name VARCHAR(128) DEFAULT '', event_types TEXT,
     UNIQUE(cookie_id, channel_id)
   );
+-- 市场监控 (v3.0.1, 移植 ai-goofish-monitor): 任务 / 运行 / 运行内商品 / 结果 / 价格快照
+-- (定义与 server/utils/schema.ts 同源; 运行库由 initSchema 自动建表, 本文件为 D1 结构真源)
+CREATE TABLE IF NOT EXISTS monitor_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name VARCHAR(128) NOT NULL UNIQUE,
+  enabled INTEGER DEFAULT 1,
+  keyword VARCHAR(255) NOT NULL,
+  description TEXT DEFAULT '',
+  decision_mode VARCHAR(16) NOT NULL DEFAULT 'ai',
+  keyword_rules TEXT DEFAULT '[]',
+  criteria TEXT DEFAULT '',
+  analyze_images INTEGER DEFAULT 1,
+  max_pages INTEGER DEFAULT 3,
+  personal_only INTEGER DEFAULT 1,
+  free_shipping INTEGER DEFAULT 1,
+  publish_days VARCHAR(8) DEFAULT '',
+  min_price VARCHAR(32) DEFAULT '',
+  max_price VARCHAR(32) DEFAULT '',
+  region VARCHAR(128) DEFAULT '',
+  cookie_id VARCHAR(64) DEFAULT '',
+  ai_config_id INTEGER DEFAULT 0,
+  notify_channel_ids TEXT DEFAULT '[]',
+  cron VARCHAR(64) DEFAULT '',
+  is_running INTEGER DEFAULT 0,
+  next_run_at TIMESTAMP,
+  last_run_at TIMESTAMP,
+  last_error TEXT DEFAULT '',
+  consecutive_failures INTEGER DEFAULT 0,
+  paused_until TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS monitor_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  trigger_type VARCHAR(16) NOT NULL DEFAULT 'manual',
+  status VARCHAR(16) NOT NULL DEFAULT 'queued',
+  pages_done INTEGER DEFAULT 0,
+  search_done INTEGER DEFAULT 0,
+  not_before TIMESTAMP,
+  lease_until TIMESTAMP,
+  stats TEXT DEFAULT '{}',
+  error TEXT DEFAULT '',
+  started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  finished_at TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS monitor_run_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  task_id INTEGER NOT NULL,
+  item_id VARCHAR(64) NOT NULL,
+  stage INTEGER DEFAULT 0,
+  basic TEXT DEFAULT '{}',
+  detail TEXT DEFAULT '{}',
+  seller TEXT DEFAULT '{}',
+  error TEXT DEFAULT '',
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(run_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS monitor_results (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  item_id VARCHAR(64) NOT NULL,
+  run_id INTEGER DEFAULT 0,
+  title VARCHAR(512) DEFAULT '',
+  price REAL,
+  price_display VARCHAR(32) DEFAULT '',
+  original_price VARCHAR(32) DEFAULT '',
+  want_count INTEGER DEFAULT 0,
+  area VARCHAR(128) DEFAULT '',
+  seller_nick VARCHAR(128) DEFAULT '',
+  seller_id VARCHAR(64) DEFAULT '',
+  pic_url TEXT DEFAULT '',
+  link TEXT DEFAULT '',
+  publish_time VARCHAR(32) DEFAULT '',
+  tags TEXT DEFAULT '[]',
+  detail TEXT DEFAULT '{}',
+  seller TEXT DEFAULT '{}',
+  price_ref TEXT DEFAULT '{}',
+  is_recommended INTEGER DEFAULT 0,
+  analysis_source VARCHAR(16) DEFAULT '',
+  score INTEGER DEFAULT 0,
+  reason TEXT DEFAULT '',
+  risk_tags TEXT DEFAULT '[]',
+  analysis TEXT DEFAULT '{}',
+  notified INTEGER DEFAULT 0,
+  status VARCHAR(16) NOT NULL DEFAULT 'active',
+  first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(task_id, item_id)
+);
+CREATE TABLE IF NOT EXISTS monitor_price_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL,
+  run_id INTEGER NOT NULL,
+  item_id VARCHAR(64) NOT NULL,
+  title VARCHAR(512) DEFAULT '',
+  price REAL NOT NULL,
+  snapshot_day VARCHAR(10) NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(task_id, run_id, item_id)
+);
 CREATE TABLE IF NOT EXISTS notification_channels (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name VARCHAR(128) NOT NULL,
@@ -742,11 +845,14 @@ CREATE INDEX IF NOT EXISTS idx_imconv_account ON im_conversations(cookie_id, upd
 CREATE INDEX IF NOT EXISTS idx_immsg_chat ON im_messages(cookie_id, chat_id, id);
 CREATE INDEX IF NOT EXISTS idx_kbgi_item ON kb_group_items(cookie_id, item_id);
 CREATE INDEX IF NOT EXISTS idx_inapp_user_created ON in_app_notifications(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_monitor_runs_task ON monitor_runs(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_monitor_run_items_run ON monitor_run_items(run_id, stage, id);
+CREATE INDEX IF NOT EXISTS idx_monitor_results_task ON monitor_results(task_id, is_recommended, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_monitor_snap_task_day ON monitor_price_snapshots(task_id, snapshot_day);
 CREATE INDEX IF NOT EXISTS idx_qrlogin_user ON qr_login_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_settle_user ON settlement_records(user_id);
 CREATE INDEX IF NOT EXISTS idx_ship_card ON card_shipments(card_id, id);
 
-CREATE TRIGGER IF NOT EXISTS trg_engine_tasks_expire AFTER UPDATE ON engine_tasks
-    WHEN NEW.status = 'running' AND OLD.status = 'pending' AND NEW.updated_at < datetime('now', '-90 seconds', 'localtime')
-    BEGIN UPDATE engine_tasks SET status = 'expired' WHERE id = NEW.id; END;
+-- engine_tasks 过期触发器已移除 (v3.0.1): 原条件使用 'localtime', 在非 UTC 时区的 SQLite 环境会把刚领取的任务
+-- 立即判过期; 运行库结构 (server/utils/schema.ts) 一直由查询侧守护过期 (initSchema 迁移会 DROP 存量触发器)。
 

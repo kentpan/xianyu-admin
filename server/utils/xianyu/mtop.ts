@@ -1215,6 +1215,70 @@ export interface IdleSearchItem {
   seller_nick: string
   area: string
   pic_url: string
+  /** 发布时间 ISO 字符串 (clickParam.args.publishTime 毫秒时间戳; 未携带为空串)。 */
+  publish_time: string
+  /** 原价文本 (exContent.oriPrice; 未携带为空串)。 */
+  original_price: string
+  /** 商品标签: 包邮 (clickParam.args.tag=freeship) / 验货宝 (fishTags.r1)。 */
+  tags: string[]
+  /** 商品跳转链接 (targetUrl, fleamarket:// 协议头已换为 https://www.goofish.com/)。 */
+  target_url: string
+}
+
+/**
+ * 搜索筛选条件 (v3.0.1 市场监控): 与 goofish.com 搜索页同款参数, 逆向自
+ * xy-site 0.0.177 p_search-index.js 的筛选拼装函数 (propValueStr.searchFilter /
+ * extraFilterValue), 取值与页面逐字一致。
+ */
+export interface IdleSearchFilter {
+  /** 快捷筛选: filterPersonal(个人闲置) / filterFreePostage(包邮) / filterAppraise(验货宝) 等。 */
+  quickFilters?: string[]
+  /** 价格区间 (元), 可只填一端。 */
+  priceRange?: { min?: string | number; max?: string | number }
+  /** 新发布天数: 3 / 7 / 14 (搜索页「新发布」下拉仅此三档)。 */
+  publishDays?: '3' | '7' | '14'
+  /** 区域 (省/市/区名称, 须与闲鱼行政区划名称一致), 只填省份即全省。 */
+  region?: { province: string; city?: string; area?: string }
+}
+
+/**
+ * 搜索请求体: 无筛选时与原请求逐字段相同 (热门商品趋势链路零变化); 有筛选时按搜索页
+ * 拼装规则追加 propValueStr.searchFilter / extraFilterValue。
+ */
+export function buildIdleSearchData(pageNumber: number, keyword: string, filter: IdleSearchFilter = {}): Record<string, any> {
+  const searchFilter: string[] = []
+  if (filter.publishDays) searchFilter.push(`publishDays:${filter.publishDays};`)
+  const min = filter.priceRange?.min
+  const max = filter.priceRange?.max
+  if (min || max) {
+    // 只填下限时页面拼出 "priceRange:100,undefined;" (concat(undefined) 字面量), 上线解析按缺失处理 — 与页面逐字一致
+    searchFilter.push(`priceRange:${min || ''},${max || 'undefined'};`)
+  }
+  if (filter.quickFilters?.length) searchFilter.push(`quickFilter:${filter.quickFilters.join(',')};`)
+  const hasFilter = searchFilter.length > 0
+  const data: Record<string, any> = {
+    pageNumber,
+    keyword,
+    fromFilter: hasFilter,
+    rowsPerPage: 30,
+    sortValue: '',
+    sortField: '',
+    customDistance: '',
+    gps: '',
+    propValueStr: hasFilter ? { searchFilter: searchFilter.join('') } : {},
+    customGps: '',
+    searchReqFromPage: 'pcSearch',
+  }
+  const region = filter.region
+  if (region?.province) {
+    // 仅区域筛选时页面保留空串 searchFilter (未走「综合」的 delete 分支), 与页面一致
+    if (!hasFilter) data.propValueStr = { searchFilter: '' }
+    const division: Record<string, string> = { province: region.province }
+    if (region.city) division.city = region.city
+    if (region.area) division.area = region.area
+    data.extraFilterValue = JSON.stringify({ divisionList: [division], excludeMultiPlacesSellers: '0', extraDivision: '' })
+  }
+  return data
 }
 
 /** 闲鱼站内搜索单页结果。 */
@@ -1278,7 +1342,8 @@ function stripHighlight(s: string): string {
 function parseSearchItem(el: any): IdleSearchItem | null {
   if (!el || typeof el !== 'object') return null
   const main = el?.data?.item?.main || el?.item?.main || el?.main || el
-  const dp = main?.exContent?.detailParams || {}
+  const ex = main?.exContent || {}
+  const dp = ex.detailParams || {}
   const args = main?.clickParam?.args || {}
   const itemId = String(dp.itemId || args.id || main?.itemId || el?.itemId || '').trim()
   if (!itemId || !/^\d+$/.test(itemId)) return null
@@ -1292,7 +1357,29 @@ function parseSearchItem(el: any): IdleSearchItem | null {
   // 卖家 uid: 搜索响应为加密串 (不可比对该无明文 uid), 仅原样保留备查
   const sellerId = String(args.seller_id || args.sellerId || main?.sellerId || '').trim()
   const pic = String(main?.picUrl || dp.picUrl || main?.mainPic || '').trim()
-  return { item_id: itemId, title, price, want_count: want, seller_id: sellerId, seller_nick: sellerNick, area, pic_url: pic }
+  const pubTs = String(args.publishTime || '').trim()
+  const publishTime = /^\d{12,}$/.test(pubTs) ? new Date(Number(pubTs)).toISOString() : ''
+  const tags: string[] = []
+  if (args.tag === 'freeship') tags.push('包邮')
+  for (const tagItem of Array.isArray(ex?.fishTags?.r1?.tagList) ? ex.fishTags.r1.tagList : []) {
+    const content = String(tagItem?.data?.content || '')
+    if (content.includes('验货宝') && !tags.includes('验货宝')) tags.push('验货宝')
+  }
+  const targetUrl = String(main?.targetUrl || '').replace(/^fleamarket:\/\//, 'https://www.goofish.com/')
+  return {
+    item_id: itemId,
+    title,
+    price,
+    want_count: want,
+    seller_id: sellerId,
+    seller_nick: sellerNick,
+    area,
+    pic_url: pic,
+    publish_time: publishTime,
+    original_price: stripHighlight(String(ex?.oriPrice || dp.oriPrice || '')).trim(),
+    tags,
+    target_url: targetUrl,
+  }
 }
 
 /**
@@ -1302,12 +1389,13 @@ function parseSearchItem(el: any): IdleSearchItem | null {
  *
  * @param keyword   搜索关键词 (如 "TG API" / 商品品类词)
  * @param page      页码 (rowsPerPage 与搜索页一致为 30)
+ * @param opts.filter 搜索筛选 (v3.0.1 市场监控: 个人闲置/包邮/价格区间/新发布天数/区域), 缺省 = 无筛选原语义
  */
 export async function fetchIdleSearch(
   cookieStr: string,
   keyword: string,
   page: number,
-  opts: { transport?: MtopTransport } = {},
+  opts: { transport?: MtopTransport; filter?: IdleSearchFilter } = {},
 ): Promise<IdleSearchPage> {
   const empty: IdleSearchPage = { items: [], nextPage: false, totalCount: 0, retMsg: '', finalCookieStr: cookieStr }
   if (!cookieStr) return { ...empty, retMsg: 'Cookie 为空' }
@@ -1315,19 +1403,7 @@ export async function fetchIdleSearch(
   if (!kw) return { ...empty, retMsg: '搜索关键词为空' }
   const r = await mtopCall<any>(
     'mtop.taobao.idlemtopsearch.pc.search',
-    {
-      pageNumber: page,
-      keyword: kw,
-      fromFilter: false,
-      rowsPerPage: 30,
-      sortValue: '',
-      sortField: '',
-      customDistance: '',
-      gps: '',
-      propValueStr: {},
-      customGps: '',
-      searchReqFromPage: 'pcSearch',
-    },
+    buildIdleSearchData(page, kw, opts.filter),
     cookieStr,
     {
       headers: {

@@ -18,6 +18,9 @@
  *      XY_PROXY_PORT 端口: 登录密钥鉴权 (HttpOnly 会话 + 防爆破) / 配置编辑 (直写 .env,
  *      保存后重启进程生效) / 详细日志手动刷新 / 上传 xianyu-proxy.mjs 覆盖 (旧文件时间戳
  *      改名备份, node --check 预检) / 停止·启动·重启服务 / 重启进程
+ *   8. GET /api/engine/monitor/tick — 市场监控定时推进 (v3.0.1): 后台 (CF Pages) 无常驻进程时,
+ *      由本代理按间隔触发监控任务的到期运行与流水线推进 (抓取请求经 http_fetch 任务通道透传,
+ *      解析/AI 判定/通知全部在后台), 运行进行中自动加快推进频率
  *
  * 部署: 上传本文件到任意能出网的机器 (Node ≥ 20; Node 20 若无内置 WebSocket
  * 请在同目录 `npm i ws`), 配好环境变量后 `node xianyu-proxy.mjs`。
@@ -55,8 +58,9 @@
  *   XY_PROXY_ADMIN_SECRET Web 管理面板登录密钥 (选填; 配置后访问 http://代理IP:端口/ 打开面板)
  *   XY_POLL_SECONDS  配置轮询间隔秒 (选填, 默认 30, 后台下发的 intervals 优先)
  *   XY_TASK_POLL_SECONDS 任务轮询间隔秒 (选填, 默认 3, 越短后台等待任务结果越快)
- *   XY_PKG_VERSION   脚本版本号 (选填, 默认 2.3.13; /health 的 script_version 上报;
- *                    单文件部署同目录没有 package.json, 版本号从这里配)
+ *   XY_MONITOR_POLL_SECONDS 市场监控推进轮询间隔秒 (选填, 默认 60, 监控运行中自动加快到 10)
+ *   XY_PKG_VERSION   脚本版本号 (在 scripts/.env 中维护, 与 package.json 的 version 同步 — 全站版本号唯一真源;
+ *                    /health 的 script_version 上报; 未配置上报 unknown)
  *
  * 唯一触碰报文内容的地方是传输层编帧 (外层帧 JSON 的 mid/ack/心跳/注册 与发送帧构造):
  * 这些字段全是短字符串/安全范围整数, 不含闲鱼业务 ID; 同步包内层 data (base64) 从不
@@ -166,9 +170,10 @@ const dotenvInfo = (() => {
   return null
 })()
 
-// 版本号: 单文件部署 (阿里云等) 同目录没有 package.json 可依, 从 .env/环境变量
-// XY_PKG_VERSION 读取, 缺省 2.3.13 (容忍手误带 v 前缀)。
-const SCRIPT_VERSION = String(process.env.XY_PKG_VERSION || '').trim().replace(/^v/i, '') || '2.3.13'
+// 版本号: 取 .env / 环境变量里的 XY_PKG_VERSION (代理独立部署, 脚本目录没有 package.json),
+// 该值与 package.json 的 version 同步维护 (全站版本号唯一真源 = package.json); 未配置上报 unknown (容忍手误带 v 前缀)。
+const SCRIPT_VERSION = String(process.env.XY_PKG_VERSION || '').trim().replace(/^v/i, '') || 'unknown'
+const SCRIPT_VERSION_LABEL = SCRIPT_VERSION === 'unknown' ? 'unknown' : `v${SCRIPT_VERSION}`
 
 const ENGINE_TOKEN = String(process.env.XY_ENGINE_TOKEN || '')
 const PROXY_PORT = Math.round(Number(process.env.XY_PROXY_PORT || 0)) || 0
@@ -184,6 +189,12 @@ const DEFAULT_POLL_SECONDS = Math.max(10, Math.round(Number(process.env.XY_POLL_
 const OWNERSHIP_RELEASE_MS = 90_000
 /** 任务轮询间隔秒 (选填, 默认 3): http_fetch 等下发任务的领取频率, 越短后台等得越短 */
 const DEFAULT_TASK_POLL_SECONDS = Math.max(2, Math.round(Number(process.env.XY_TASK_POLL_SECONDS || 3)) || 3)
+/** 市场监控推进轮询间隔秒 (选填, 默认 60): 独立代理模式下后台无常驻进程, 市场监控的定时推进由本代理
+ *  按此间隔调用后台 /api/engine/monitor/tick 驱动; 有监控运行进行中时自动加快到 MONITOR_FAST_POLL_SECONDS */
+const DEFAULT_MONITOR_POLL_SECONDS = Math.max(10, Math.round(Number(process.env.XY_MONITOR_POLL_SECONDS || 60)) || 60)
+const MONITOR_FAST_POLL_SECONDS = 10
+/** 后台不支持市场监控 (旧版后台返回 404) 时的降级轮询间隔秒: 不刷错误日志, 低频探测后台升级 */
+const MONITOR_UNSUPPORTED_POLL_SECONDS = 600
 // Web 管理面板登录密钥 (选填): 配置后 XY_PROXY_PORT 端口同源开启 Web 面板。
 // let: 面板内修改后热生效 (其余配置改动需重启进程读取)。
 let PANEL_SECRET = String(process.env.XY_PROXY_ADMIN_SECRET || '').trim()
@@ -301,6 +312,8 @@ const backends = ADMIN_URLS.map((url, index) => {
     configUrl: `${url}/api/engine/config`,
     eventsUrl: `${url}/api/engine/events`,
     tasksUrl: `${url}/api/engine/tasks`,
+    monitorUrl: `${url}/api/engine/monitor/tick`,
+    monitorUnsupported: false,
     active: false,
     everActive: false,
     paused: false,
@@ -321,7 +334,7 @@ const backends = ADMIN_URLS.map((url, index) => {
 // 启动即打印生效配置全貌: 后台地址是排查「全部超时」的第一现场 —— 配错了/指向了旧
 // 后台, 这一行日志直接可见, 不用再猜。
 log(
-  `启动配置: 后台(${ADMIN_URLS.length})=${ADMIN_URLS.join(' | ')} | 接入令牌=${ENGINE_TOKEN.slice(0, 6)}…(长度 ${ENGINE_TOKEN.length}) | 脚本版本=v${SCRIPT_VERSION} | ` +
+  `启动配置: 后台(${ADMIN_URLS.length})=${ADMIN_URLS.join(' | ')} | 接入令牌=${ENGINE_TOKEN.slice(0, 6)}…(长度 ${ENGINE_TOKEN.length}) | 脚本版本=${SCRIPT_VERSION_LABEL} | ` +
     `配置轮询=${DEFAULT_POLL_SECONDS}s | 任务轮询=${DEFAULT_TASK_POLL_SECONDS}s | HTTP服务=${PROXY_PORT ? `开启 (端口 ${PROXY_PORT}${PANEL_SECRET ? ' + Web面板' : ''})` : '关闭'} | ` +
     `配置来源=${dotenvInfo ? dotenvInfo.path : '进程环境变量'}`,
 )
@@ -1869,7 +1882,7 @@ async function apiCall(b, url, body, timeoutMs = 30_000) {
     const errText = await res.text().catch(() => '')
     throw Object.assign(
       new Error(`${label}: 后台[${b.index}] 响应异常 HTTP ${res.status} (${elapsed}ms)${errText ? ` — ${errText.slice(0, 160)}` : ''}`),
-      { label },
+      { label, status: res.status },
     )
   }
   const json = await res.json().catch(() => ({}))
@@ -2571,6 +2584,57 @@ async function tasksLoop(token) {
   }
 }
 
+/* ------------- 市场监控定时推进 (v3.0.1): 后台 (CF Pages) 无常驻进程, 监控任务的到期触发与流水线推进
+ * 由本代理按间隔调用 /api/engine/monitor/tick 驱动 — 抓取请求仍由后台构造签名, 经上方 http_fetch 任务通道
+ * 由本代理透传 (任务轮询循环与 tick 请求并行), 解析/AI/通知全部在后台, 本代理零业务逻辑。
+ * tick 响应 { running, wait_ms }: 运行进行中按 wait_ms (步间人化延迟) 续推, 否则回到常规间隔。 -------------
+ */
+
+/**
+ * 触发一次监控推进, 返回下次推进前的等待毫秒数 (0 = 无运行进行中, 按常规间隔轮询)。
+ * 旧版后台无该端点 (404): 标记不支持并低频探测, 不按错误刷日志。
+ */
+async function monitorTickOnce(b) {
+  if (!b.active || b.paused || b.fatalDisabled || !backendListenEnabled(b) || Date.now() < b.rateLimitedUntil) return 0
+  let resp
+  try {
+    resp = await apiCall(b, b.monitorUrl, undefined, 45_000)
+  } catch (e) {
+    if (e?.fatal) {
+      handleFatalError(b, e)
+      return 0
+    }
+    if (e?.status === 404) {
+      if (!b.monitorUnsupported) log(`后台[${b.index}] ${b.host} 不支持市场监控 (接口 404, 需升级后台), 每 ${MONITOR_UNSUPPORTED_POLL_SECONDS}s 低频探测`)
+      b.monitorUnsupported = true
+      return 0
+    }
+    if (e?.rateLimited) return 0
+    log(`监控推进失败: 后台[${b.index}] ${b.host} — ${e?.message} — 下轮重试`)
+    return 0
+  }
+  if (b.monitorUnsupported) {
+    b.monitorUnsupported = false
+    log(`后台[${b.index}] ${b.host} 已支持市场监控, 恢复定时推进`)
+  }
+  const running = !!resp?.running
+  const wait = Number(resp?.wait_ms) || 0
+  return running ? Math.max(1000, Math.min(wait || MONITOR_FAST_POLL_SECONDS * 1000, MONITOR_FAST_POLL_SECONDS * 1000)) : 0
+}
+
+async function monitorLoop(token) {
+  while (!stopped && engineOn && token === loopToken) {
+    let wait = 0
+    for (const b of backends) {
+      if (stopped || engineOn !== true || token !== loopToken) return
+      wait = Math.max(wait, await monitorTickOnce(b))
+    }
+    const unsupported = backends.every((b) => b.monitorUnsupported || !b.active)
+    const idleMs = jitter((unsupported ? MONITOR_UNSUPPORTED_POLL_SECONDS : DEFAULT_MONITOR_POLL_SECONDS) * 1000, 0.1)
+    await sleep(wait > 0 && wait < idleMs ? wait : idleMs)
+  }
+}
+
 /**
  * 状态心跳: 空闲期也定期上报连接状态, 后台账号心跳 (cookies.last_check_at) 由此保持
  * 新鲜 —— 否则静默 60s 后监听页会把在线账号误判为 engine_offline (监听中归零)。
@@ -2604,10 +2668,11 @@ function startEngine(reason = '面板操作') {
     if (existsSync(ENGINE_STOP_FLAG)) unlinkSync(ENGINE_STOP_FLAG)
   } catch {}
   const token = ++loopToken
-  log(`引擎启动 (${reason}): 配置轮询 / 任务通道 / 状态心跳全部恢复`)
+  log(`引擎启动 (${reason}): 配置轮询 / 任务通道 / 状态心跳 / 市场监控推进全部恢复`)
   void configLoop(token)
   void tasksLoop(token)
   void statusHeartbeatLoop(token)
+  void monitorLoop(token)
   return true
 }
 
@@ -3503,7 +3568,7 @@ if (PROXY_PORT > 0) {
       res.end(
         JSON.stringify({
           ok: true,
-          script_version: `v${SCRIPT_VERSION}`,
+          script_version: SCRIPT_VERSION_LABEL,
           engine_active: anyEngineActive(),
           engine_running: engineOn,
           gateway: true,

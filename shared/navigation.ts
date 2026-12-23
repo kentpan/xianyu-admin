@@ -34,6 +34,8 @@ export const NAV_ITEMS: NavItem[] = [
   { path: '/filters', label: '消息过滤', icon: 'filter', group: 'main' },
   { path: '/notification-channels', label: '通知渠道', icon: 'channels', group: 'main' },
   { path: '/message-notifications', label: '消息通知', icon: 'msgNotify', group: 'main' },
+  // 市场监控 (v3.0.1): 关键词定时搜索全平台商品 → AI/关键词判定 → 推荐通知 (子页 /monitor/results)
+  { path: '/monitor', label: '市场监控', icon: 'search', group: 'main' },
   // 返佣分销系统
   { path: '/distribution/supply', label: '货源广场', icon: 'store', group: 'main' },
   { path: '/distribution/docked', label: '我的对接', icon: 'link', group: 'main' },

@@ -7,6 +7,7 @@
 import type { DatabaseAdapter } from './db'
 // (v2.3.0) 菜单种子计数比对: 相对路径导入 (#shared 别名在 Nitro 部分热更新时可能未解析)
 import { NAV_ITEMS } from '../../shared/navigation'
+import { MONITOR_BASE_PROMPT_DEFAULT } from './monitor/prompt'
 
 const AUTO = {
   sqlite: 'INTEGER PRIMARY KEY AUTOINCREMENT',
@@ -689,6 +690,122 @@ const SCHEMA: string[] = [
     pending INTEGER DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   )`,
+  // ---- 市场监控 (v3.0.1, 移植 ai-goofish-monitor): 关键词监控任务 → 定时抓取 → AI/关键词判定 → 通知 ----
+  // 抓取替换为闲鱼 mtop 签名接口 (搜索/详情/卖家主页), 定时推进由监听引擎驱动 (内置引擎 = Nitro
+  // 插件; 独立代理 = 代理轮询 /api/engine/monitor/tick, 抓取请求经既有 http_fetch 任务通道透传)。
+  // 任务行: is_running=1 表示有排队/运行中的运行 (防重复入队); next_run_at 由 cron 推算 (ISO, UTC);
+  // consecutive_failures/paused_until = 失败熔断 (连续失败达阈值暂停一段时间, 手动运行解除)。
+  `CREATE TABLE IF NOT EXISTS monitor_tasks (
+    id __AUTO__,
+    name VARCHAR(128) NOT NULL UNIQUE,
+    enabled INTEGER DEFAULT 1,
+    keyword VARCHAR(255) NOT NULL,
+    description TEXT DEFAULT '',
+    decision_mode VARCHAR(16) NOT NULL DEFAULT 'ai',
+    keyword_rules TEXT DEFAULT '[]',
+    criteria TEXT DEFAULT '',
+    analyze_images INTEGER DEFAULT 1,
+    max_pages INTEGER DEFAULT 3,
+    personal_only INTEGER DEFAULT 1,
+    free_shipping INTEGER DEFAULT 1,
+    publish_days VARCHAR(8) DEFAULT '',
+    min_price VARCHAR(32) DEFAULT '',
+    max_price VARCHAR(32) DEFAULT '',
+    region VARCHAR(128) DEFAULT '',
+    cookie_id VARCHAR(64) DEFAULT '',
+    ai_config_id INTEGER DEFAULT 0,
+    notify_channel_ids TEXT DEFAULT '[]',
+    cron VARCHAR(64) DEFAULT '',
+    is_running INTEGER DEFAULT 0,
+    next_run_at TIMESTAMP,
+    last_run_at TIMESTAMP,
+    last_error TEXT DEFAULT '',
+    consecutive_failures INTEGER DEFAULT 0,
+    paused_until TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`,
+  // 运行记录: queued (已入队) → running → done/failed; 每步落库可跨多次 tick 续跑;
+  // not_before = 步间人化延迟的最早下一步时刻; lease_until = 推进器租约 (多实例互斥)。
+  `CREATE TABLE IF NOT EXISTS monitor_runs (
+    id __AUTO__,
+    task_id INTEGER NOT NULL,
+    trigger_type VARCHAR(16) NOT NULL DEFAULT 'manual',
+    status VARCHAR(16) NOT NULL DEFAULT 'queued',
+    pages_done INTEGER DEFAULT 0,
+    search_done INTEGER DEFAULT 0,
+    not_before TIMESTAMP,
+    lease_until TIMESTAMP,
+    stats TEXT DEFAULT '{}',
+    error TEXT DEFAULT '',
+    started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    finished_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_monitor_runs_task ON monitor_runs(task_id, id)`,
+  // 单次运行内搜索到的商品: stage 0=搜索基础信息 / 1=已取详情 / 2=已取卖家主页 / 3=处理完成
+  `CREATE TABLE IF NOT EXISTS monitor_run_items (
+    id __AUTO__,
+    run_id INTEGER NOT NULL,
+    task_id INTEGER NOT NULL,
+    item_id VARCHAR(64) NOT NULL,
+    stage INTEGER DEFAULT 0,
+    basic TEXT DEFAULT '{}',
+    detail TEXT DEFAULT '{}',
+    seller TEXT DEFAULT '{}',
+    error TEXT DEFAULT '',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(run_id, item_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_monitor_run_items_run ON monitor_run_items(run_id, stage, id)`,
+  // 监控结果 (任务 × 商品 唯一, 再次搜到只刷新 last_seen_at): 推荐/判定来源/评分/理由/风险标签 +
+  // 商品与卖家详情快照 + 价格参考; status: active=正常 / hidden=已隐藏 / expired=已下架
+  `CREATE TABLE IF NOT EXISTS monitor_results (
+    id __AUTO__,
+    task_id INTEGER NOT NULL,
+    item_id VARCHAR(64) NOT NULL,
+    run_id INTEGER DEFAULT 0,
+    title VARCHAR(512) DEFAULT '',
+    price REAL,
+    price_display VARCHAR(32) DEFAULT '',
+    original_price VARCHAR(32) DEFAULT '',
+    want_count INTEGER DEFAULT 0,
+    area VARCHAR(128) DEFAULT '',
+    seller_nick VARCHAR(128) DEFAULT '',
+    seller_id VARCHAR(64) DEFAULT '',
+    pic_url TEXT DEFAULT '',
+    link TEXT DEFAULT '',
+    publish_time VARCHAR(32) DEFAULT '',
+    tags TEXT DEFAULT '[]',
+    detail TEXT DEFAULT '{}',
+    seller TEXT DEFAULT '{}',
+    price_ref TEXT DEFAULT '{}',
+    is_recommended INTEGER DEFAULT 0,
+    analysis_source VARCHAR(16) DEFAULT '',
+    score INTEGER DEFAULT 0,
+    reason TEXT DEFAULT '',
+    risk_tags TEXT DEFAULT '[]',
+    analysis TEXT DEFAULT '{}',
+    notified INTEGER DEFAULT 0,
+    status VARCHAR(16) NOT NULL DEFAULT 'active',
+    first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(task_id, item_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_monitor_results_task ON monitor_results(task_id, is_recommended, last_seen_at)`,
+  // 价格快照 (任务 × 运行 × 商品 唯一): 每次搜索到的全部商品价格, 用于市场均价/历史走势/性价比参考
+  `CREATE TABLE IF NOT EXISTS monitor_price_snapshots (
+    id __AUTO__,
+    task_id INTEGER NOT NULL,
+    run_id INTEGER NOT NULL,
+    item_id VARCHAR(64) NOT NULL,
+    title VARCHAR(512) DEFAULT '',
+    price REAL NOT NULL,
+    snapshot_day VARCHAR(10) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(task_id, run_id, item_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_monitor_snap_task_day ON monitor_price_snapshots(task_id, snapshot_day)`,
 ]
 
 /**
@@ -1125,6 +1242,13 @@ const MIGRATIONS: string[] = [
   `ALTER TABLE im_messages ADD COLUMN send_source VARCHAR(20) DEFAULT ''`,
   // is_ai 列补齐 (d1-schema.sql 建表含此列但本文件 im_messages CREATE 历史遗漏, ALTER 幂等)
   `ALTER TABLE im_messages ADD COLUMN is_ai INTEGER DEFAULT 0`,
+  // (v3.0.1) 任务过期触发器清理: 早期 d1-schema.sql 曾定义 trg_engine_tasks_expire, 其条件
+  // datetime('now','-90 seconds','localtime') 在非 UTC 时区的 SQLite 环境 (如东八区的自托管
+  // Node) 比 CURRENT_TIMESTAMP 写入的 UTC updated_at 大出时区偏移, 任务一被领取 (pending→running)
+  // 即被判过期, 整条代理任务通道 (订单同步/手动发送/市场监控) 全部报「任务过期」。运行库结构
+  // (本文件) 从不创建该触发器, 过期判定由查询侧守护 (tasks 领取 / order-task 轮询) 负责 —
+  // 存量导入库在此统一移除, 幂等可重复执行。
+  `DROP TRIGGER IF EXISTS trg_engine_tasks_expire`,
 ]
 
 const DEFAULT_SETTINGS: { key: string; value: string; description: string }[] = [
@@ -1180,6 +1304,12 @@ const DEFAULT_SETTINGS: { key: string; value: string; description: string }[] = 
   { key: 's3_bucket', value: '', description: 'S3 存储桶名' },
   { key: 's3_path_style', value: 'true', description: 'S3 path-style 寻址 (R2/MinIO 必须 true)' },
   { key: 'storage_cdn_base_url', value: '', description: '外部访问 CDN 域名 (如 https://cdn.example.com)' },
+  // 市场监控 (v3.0.1): AI 分析基础提示词 ({{CRITERIA_SECTION}} 由任务级分析标准填充) /
+  // 失败熔断阈值与暂停时长 / AI 图片分析单商品最多图片数 (0 = 仅按文字分析)
+  { key: 'monitor_base_prompt', value: MONITOR_BASE_PROMPT_DEFAULT, description: '市场监控 AI 分析基础提示词' },
+  { key: 'monitor_failure_threshold', value: '3', description: '市场监控连续失败暂停阈值(次)' },
+  { key: 'monitor_failure_pause_seconds', value: '86400', description: '市场监控失败暂停时长(秒)' },
+  { key: 'monitor_max_images', value: '6', description: '市场监控 AI 图片分析单商品最多图片数(0=不分析图片)' },
 ]
 
 /**

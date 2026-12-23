@@ -790,6 +790,33 @@ jobs:
           npx wrangler d1 execute "$D1_NAME" --remote --file="$SEED_FILE"
           echo "✓ D1 seed 数据已推送: $SEED_FILE"
 
+      - name: Apply versioned SQL upgrade (prisma/sql-upgrade-v{version}.sql, if present)
+        # 版本化 SQL 增量: schema 或存量数据有变更时新增 prisma/sql-upgrade-v{package.json.version}.sql,
+        # 本步骤检测该文件存在则幂等应用到线上 D1, 不存在则跳过。
+        # 幂等执行: 先拉远端 sqlite_master, 经 scripts/d1-upgrade-filter.mjs 过滤
+        # (CREATE 归一 IF NOT EXISTS、远端已存在的列剔除 ADD COLUMN、剥离 PRAGMA/事务包裹),
+        # 只执行真实增量, 重跑安全; 迁移执行失败必须使部署失败, 不得发布半迁移版本。
+        if: env.PROXY_PASSTHROUGH != 'true' && env.D1_NAME != '' && env.D1_ID != ''
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          SQL_FILE="prisma/sql-upgrade-v${PKG_VERSION}.sql"
+          if [ ! -f "$SQL_FILE" ]; then
+            echo "未检测到 prisma/sql-upgrade-v${PKG_VERSION}.sql → 跳过版本化 SQL 增量"
+            exit 0
+          fi
+          echo "检测到版本化 SQL 增量: $SQL_FILE → 幂等应用到 D1"
+          INV_Q="SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name != '_sync_meta'"
+          npx wrangler d1 execute "$D1_NAME" --remote --json --command "$INV_Q" > /tmp/d1-upgrade-remote-inv.json
+          node scripts/d1-upgrade-filter.mjs "$SQL_FILE" /tmp/d1-upgrade-remote-inv.json /tmp/sql-upgrade-final.sql
+          if [ -s /tmp/sql-upgrade-final.sql ]; then
+            echo "待执行增量语句:"
+            cat /tmp/sql-upgrade-final.sql
+            npx wrangler d1 execute "$D1_NAME" --remote -y --file=/tmp/sql-upgrade-final.sql
+            echo "✅ 版本化 SQL 增量已应用(幂等过滤后): $SQL_FILE"
+          else
+            echo "✓ 版本化 SQL 增量内容远端已全部就位 → 零写入"
+          fi
+
       - name: Migrate D1 schema (additive, data-preserving)
         # v8.9.18: 摘掉"全量重建"这把屠刀 —— 原步骤(v8.9.14)以本地 dump 哈希为门控,
         # 一有差异就 DROP D1 全部对象按仓库 dev 库重建, 线上最新数据(订单/会话/卡密/

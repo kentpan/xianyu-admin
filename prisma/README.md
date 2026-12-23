@@ -1,28 +1,61 @@
-# prisma/ 目录 — 数据库文件与 SQL 结构真源
+# SQLite / Cloudflare D1 数据库迁移规范
 
-> v2.3.13 建立本规则。此前版本曾缺失本文件（文档债），本文件由 v2.3.13 会话补齐。
+本项目使用 SQLite（Node/本地运行）与 Cloudflare D1（线上 Edge 运行）。两者共享
+`prisma/schema.sql` 作为当前目标结构定义；`prisma/` 目录不代表项目使用 Prisma Client。
 
-## 文件职责
+## 版本化迁移规则（强制）
 
-| 文件 | 职责 |
-| --- | --- |
-| `xianyu_admin.db` | 运行库（SQLite）。`XY_DATABASE_URL=file:...` 可覆盖路径/库名。运行期由 `server/utils/schema.ts` 的 initSchema 自动建表/迁移/种子，禁止手工 ALTER。 |
-| `xianyu_admin.db-wal` / `-shm` | SQLite WAL 边车。**换库必删**（孤儿 WAL 重放旧页面 = "database disk image is malformed" 的根因，v2.3.12 起运行时自动隔离 + deploy.sh 晋升式部署双防线）。 |
-| `d1-schema.sql` | Cloudflare D1 生产库结构真源（CREATE TABLE / INDEX / TRIGGER 全量幂等 DDL）。**schema 变更必须与本文件同步**。 |
-| `seed.sql` | D1 初始种子数据。 |
-| `xianyu-admin-YYYYMMDD.sql` | 全量备份 dump（CREATE TABLE + INSERT）。导入到空库即完整还原。 |
+1. **每次发版先比较 schema。** 对比上一发布版本与本次 `prisma/schema.sql`、实际 SQLite
+   `sqlite_master` 和 D1 目标结构。只要表、列、索引、触发器或视图发生新增、修改、删除，
+   必须创建 `prisma/sql-upgrade-v<版本号>.sql`，其中版本号必须与 `package.json` 完全一致。
+2. **无结构变化不创建空文件。** 仅业务代码、配置 JSON 或查询逻辑变化，不属于 schema 迁移。
+3. **迁移文件只写增量。** 不得用全量 dump 覆盖线上数据。新增对象优先使用
+   `IF NOT EXISTS`；数据更新使用明确的 `WHERE` 条件；迁移可能重跑时必须幂等。
+   注：SQLite 无 `ADD COLUMN IF NOT EXISTS`，裸 `ALTER TABLE ... ADD COLUMN` 无法在
+   SQL 文件内自幂等 —— D1 侧的幂等由部署工作流保证（见规则 6），本地 SQLite 侧由
+   应用层 `ensureAppSchema` 列探测保证，迁移文件本身照写裸 ALTER 即可。
+4. **SQLite 与 D1 兼容。** 迁移 SQL 应使用两端共同支持的 SQLite SQL 子集。若某项操作两端
+   不兼容，必须拆分并在工作流/本地迁移器中明确区分执行，不得静默跳过。
+5. **破坏性变更先迁数据。** 删除/重命名列或表前，先新增目标结构、复制并校验数据、更新
+   读写代码，确认回滚/备份策略后再清理旧结构。禁止直接删除仍有业务数据的字段。
+6. **部署固定检测。** `.github/workflows/pages-deploy.yml` 根据 `package.json.version` 检测
+   `prisma/sql-upgrade-v<版本号>.sql`：存在则先拉取线上 D1 `sqlite_master`，经
+   `scripts/d1-upgrade-filter.mjs` 幂等过滤（CREATE 归一 `IF NOT EXISTS`、远端已存在的
+   列剔除 `ADD COLUMN`、剥离 `PRAGMA`/事务包裹）后只执行真实增量；全部就位则零写入。
+   不存在则跳过。迁移执行失败必须使部署失败，不得继续发布半迁移版本。重跑安全：
+   线上列可能已被运行时 `ensureAppSchema` 或上次部署提前补齐，工作流不得假设
+   "迁移只执行一次"。
+7. **本地 SQLite 同步执行。** 发布/升级到 Node SQLite 实例时，必须在应用新代码前应用同一
+   版本迁移脚本；不得只更新 D1 而遗漏本地 SQLite。执行后核对 `sqlite_master` 和关键数据行数。
+8. **发版记录。** 每次 schema 变更在本文件追加版本、变更摘要、数据迁移说明和验证结果；
+   无 schema 变更时记录“无 schema 变更”。
+9. **测试要求。** 至少在旧版 SQLite 数据副本上测试迁移、重复执行测试（如声明幂等）、
+   `PRAGMA integrity_check`、关键表行数/约束校验；D1 部署后检查结构与关键查询。
+10. **敏感数据保护。** `sql-upgrade-v*.sql` 只能包含结构/必要的非敏感字典数据迁移，
+    严禁写入 Token、密码、API Key、用户会话或真实用户个人数据。通用公开源码包不得携带
+    生产 SQLite/全量 SQL dump；只有明确交付给数据所有者的私有升级包才可包含其数据库，
+    且必须限制分发范围并提醒收件人按敏感备份保管。
+11. **未发布的升级合并为单文件。** 生成 `sql-upgrade-v<版本号>.sql` 前先检测项目已提交版本：
+    若已提交版本尚未包含上一次的升级 SQL（即上一次升级尚未发布），不得生成多个 upgrade
+    文件，须把所有尚未发布的升级内容合并进同一个 `sql-upgrade-v<当前版本号>.sql`（并删除
+    中间版本文件），版本号与 `package.json` 保持一致。合并动作本身无需再次升级版本号或
+    另建 upgrade SQL；合并后的整文件仍须满足规则 3 的幂等要求。
 
-## Schema 变更规则（版本化）
+## 发版记录
 
-1. **唯一真源**：`server/utils/schema.ts` 的 `SCHEMA` / `MIGRATIONS` / `DEFAULT_SETTINGS`。任何表/索引/列变更先改这里。
-2. **同步 D1**：变更必须镜像到 `prisma/d1-schema.sql`（表定义进表区，索引按字母序进尾部索引区）。
-3. **标注版本**：新增语句加 `(v2.3.x)` 前缀注释，说明动机（根因，非补丁）。
-4. **自动落地**：`initSchema` 靠 `schema_fingerprint`（SCHEMA+MIGRATIONS+种子的哈希）检测变更——指纹变化即触发全量 `CREATE ... IF NOT EXISTS` 幂等补齐，无需手工迁移脚本。
-5. **计数器/派生表**：涉及派生数据（如 `user_notification_state`）必须同时定义存量回填（initSchema 内幂等 `INSERT OR IGNORE ... SELECT`）并覆盖**全部**写入点，缺一处即漂移。
-6. **打包前自查**：schema.ts ↔ d1-schema.sql 逐条对齐；`node:sqlite` 打开运行库跑 `PRAGMA integrity_check`；确认 `.db-wal`/`-shm` 不入包。
-
-## 版本记录
-
-- **v2.3.13**：
-  - `in_app_notifications` 新增索引 `idx_inapp_user_created(user_id, created_at)` — 铃铛每 60s 轮询的列表查询原为全表扫描，云端行读取超日限额。
-  - 新增表 `user_notification_state(user_id PK, total, unread, updated_at)` — unread/total 计数器（写点：notify.ts / seed.post.ts / read.post.ts 同笔维护；存量库 initSchema 一次性回填），替代每次轮询两条 `COUNT(*)` 全表扫描。
+- **v3.0.1**（市场监控，移植 ai-goofish-monitor）：
+  - 变更摘要：
+    - 新增表 `monitor_tasks` / `monitor_runs` / `monitor_run_items` / `monitor_results` / `monitor_price_snapshots`。
+    - 新增索引 `idx_monitor_runs_task` / `idx_monitor_run_items_run` / `idx_monitor_results_task` / `idx_monitor_snap_task_day`。
+    - 删除触发器 `trg_engine_tasks_expire`：其过期条件使用 `localtime`，在非 UTC 时区的 SQLite 环境会把刚领取的引擎任务立即判为过期；运行库的过期判定由查询侧守护，不依赖该触发器。
+    - 新增系统设置缺省行（非敏感字典数据）：`monitor_base_prompt` / `monitor_failure_threshold` / `monitor_failure_pause_seconds` / `monitor_max_images`。
+  - 迁移文件：`prisma/sql-upgrade-v3.0.1.sql`（版本号与 `package.json` 一致；仅增量；全部语句可重复执行；只使用 SQLite 与 D1 共同支持的 SQL，不含 `PRAGMA` / 事务包裹 / 裸 `ALTER TABLE`）。项目内此前没有任何 `sql-upgrade-v*.sql`，无需合并未发布的升级（规则 11）。
+  - 数据迁移说明：无业务数据迁移；仅按主键补插 4 条缺省设置，已存在的键不覆盖。
+  - 验证结果（本地 SQLite；取 v3.0.0 结构的数据副本 3 份：v3.0.0 包内数据库、部署首次启动前与启动后的快照）：
+    - 首次执行后 5 张表 + 4 个索引全部就位，建表文本与 `prisma/d1-schema.sql`、`server/utils/schema.ts` 逐条一致；旧触发器已移除。
+    - `system_settings` 由 61 行增至 65 行，其余 63 张表行数不变。
+    - 重复执行无报错，结构与行数不变。
+    - `PRAGMA integrity_check` 为 ok，`PRAGMA foreign_key_check` 无违规。
+    - 迁移后执行新版应用启动期的建表与列迁移语句（`initSchema`）：不再新增任何结构对象；`engines.last_poll_host` 这一早于本版本的既有列迁移，在已迁移库与未升级库上的表现一致。
+  - 未验证：Cloudflare D1 侧的实际执行（沙盒内没有 D1；`scripts/d1-upgrade-filter.mjs` 已用真实 v3.0.0 / v3.0.1 库构造的远端清单在本地全量测试，含三种 JSON 形态与端到端执行比对，见脚本头注释的过滤规则）。
+  - 工作流接入：`.github/workflows/pages-deploy.yml` 已含「Apply versioned SQL upgrade」步骤（取自上传的 pages-deploy.yml）：按 `package.json.version` 检测 `prisma/sql-upgrade-v<版本号>.sql`，存在则拉取线上 `sqlite_master` 经 `scripts/d1-upgrade-filter.mjs` 幂等过滤后只执行真实增量，全部就位则零写入；不存在则跳过。上传文件中的另外两处新增（`npm run prebuild`、oxc-parser 护栏）未采纳：本项目 `package.json` 没有 `prebuild` 脚本，整文件覆盖会导致构建步骤直接失败。
