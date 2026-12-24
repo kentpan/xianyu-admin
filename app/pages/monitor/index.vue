@@ -218,7 +218,7 @@
                 <td class="text-slate-600 dark:text-slate-300">
                   <p class="max-w-[240px] whitespace-normal" :title="searchSummary(t)">{{ searchSummary(t) }}</p>
                 </td>
-                <td class="text-slate-600 dark:text-slate-300">{{ t.cron || '仅手动运行' }}</td>
+                <td class="text-slate-600 dark:text-slate-300">{{ t.cron || '单次运行' }}</td>
                 <td>
                   <template v-if="t.is_running">
                     <span class="text-emerald-600 dark:text-emerald-400">● 运行中</span>
@@ -243,7 +243,8 @@
                 <td class="text-slate-500 dark:text-slate-400">{{ t.last_run_at ? formatTime(t.last_run_at) : '—' }}</td>
                 <td class="text-right">
                   <div class="flex items-center justify-end gap-1">
-                    <button class="btn-ghost !px-2 !py-1" :disabled="t.is_running" @click="runNow(t)">立即运行</button>
+                    <button v-if="t.is_running" class="btn-ghost !px-2 !py-1 text-rose-600 dark:text-rose-400" @click="stopRun(t)">停止</button>
+                    <button v-else class="btn-ghost !px-2 !py-1" @click="runNow(t)">立即运行</button>
                     <button class="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-brand-600" title="运行记录" @click="openRuns(t)">
                       <Icon name="clock" />
                     </button>
@@ -723,10 +724,10 @@
 <script setup lang="ts">
 import {
   createMonitorTask, deleteMonitorTask, generateMonitorCriteria, getMonitorOptions, getMonitorOverview,
-  getMonitorRuns, getMonitorSettings, getMonitorTasks, runMonitorTask, saveMonitorSettings, updateMonitorTask,
+  getMonitorRuns, getMonitorSettings, getMonitorTasks, runMonitorTask, saveMonitorSettings, stopMonitorTask, updateMonitorTask,
   type MonitorOptions, type MonitorOverview, type MonitorRun, type MonitorSettings, type MonitorTask,
 } from '~/api/monitor'
-import { getOrderTrends, getHotTrends, syncHotTrends, getOrders, syncAllOrders, repairOrders } from '~/api/orders'
+import { getOrder, getOrderTrends, getHotTrends, syncHotTrends, getOrders, syncAllOrders, repairOrders } from '~/api/orders'
 import type { Order, OrderTrends, HotTrendItem } from '~/api/orders'
 import { useToast } from '~/composables/useToast'
 import regionTree from '../../../shared/goofish-regions.json'
@@ -996,6 +997,17 @@ async function runNow(t: MonitorTask) {
   }
 }
 
+async function stopRun(t: MonitorTask) {
+  try {
+    const r = await stopMonitorTask(t.id)
+    if (r.stopped) toast.success('已停止当前运行')
+    else toast.warning('任务当前未在运行')
+    await load()
+  } catch (e: any) {
+    toast.error(e?.message || '停止运行失败')
+  }
+}
+
 async function remove(t: MonitorTask) {
   if (!confirm(`确定删除监控任务「${t.name}」？其运行记录、监控结果与价格快照将一并删除。`)) return
   try {
@@ -1125,9 +1137,18 @@ function goOtherPage(p: number) {
 /* ---- 全量订单详情抽屉 (与订单管理共用 OrderDetailDrawer) ---- */
 const trendDetailOpen = ref(false)
 const trendDetail = ref<Order | null>(null)
-function openTrendOrder(o: Order) {
+async function openTrendOrder(o: Order) {
   trendDetail.value = o
   trendDetailOpen.value = true
+  try {
+    const full = (await getOrder(o.order_id)) as Order & { receiver_fetch_error?: string }
+    Object.assign(o, full)
+    trendDetail.value = full
+    if (full.receiver_fetch_error) toast.error(`收货信息获取失败: ${full.receiver_fetch_error}`)
+  } catch (e: any) {
+    console.error(`[orders] 订单 ${o.order_id} 详情加载失败:`, e)
+    toast.error(e?.message || '订单详情获取失败')
+  }
 }
 
 /* ---- 全量订单同步 (闲鱼趋势「同步订单」按钮) ---- */

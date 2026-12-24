@@ -1291,8 +1291,8 @@ export interface IdleSearchPage {
 }
 
 /**
- * 在搜索响应内定位商品数组: BFS ≤5 层, 返回首个"元素为对象且可解析出商品 ID+标题"
- * 的非空数组 — 实测容器路径为 data.resultList (元素含 data.item.main), 兼容后续版本变化。
+ * 在搜索响应内定位商品数组: BFS ≤5 层, 返回首个"元素可解析出 itemId+title"的非空数组。
+ * data.resultList[].data.item.main.exContent.{itemId,title} 为真实主路径。
  */
 function locateSearchItems(root: any): any[] {
   const queue: any[] = [root]
@@ -1307,9 +1307,10 @@ function locateSearchItems(root: any): any[] {
           node.length &&
           node.some((el) => {
             if (!el || typeof el !== 'object' || Array.isArray(el)) return false
-            const dp = el?.data?.item?.main?.exContent?.detailParams || {}
+            const ex = el?.data?.item?.main?.exContent || {}
+            const dp = ex.detailParams || {}
             const args = el?.data?.item?.main?.clickParam?.args || {}
-            return String(dp.itemId || args.id || el.itemId || '') && String(dp.title || el.title || '')
+            return Boolean(String(ex.itemId || dp.itemId || args.id || el.itemId || '') && String(ex.title || dp.title || el.title || ''))
           })
         ) {
           return node
@@ -1332,12 +1333,26 @@ function stripHighlight(s: string): string {
     .trim()
 }
 
+/** 上游 exContent.price 为 [{text}] 分段数组, 拼接后按「万」换算为纯数字文本。 */
+function parseExPrice(parts: unknown): string {
+  if (!Array.isArray(parts)) return ''
+  const raw = parts
+    .filter((p): p is { text?: unknown } => !!p && typeof p === 'object')
+    .map((p) => String(p.text ?? ''))
+    .join('')
+    .replace(/当前价|[¥￥,\s]/g, '')
+  if (!raw) return ''
+  if (raw.endsWith('万')) {
+    const v = Number(raw.slice(0, -1)) * 10000
+    return Number.isFinite(v) ? String(Math.round(v)) : ''
+  }
+  return /^\d+(\.\d+)?$/.test(raw) ? raw : ''
+}
+
 /**
- * 解析搜索结果单条商品 (v2.3.0, 实测 goofish.com 搜索页同源结构):
- * el.data.item.main.{exContent.detailParams, clickParam.args} 为主路径, 多候选兑底;
- * 字段全部原样取自响应 (title 剥离高亮标签, price/形状校验), 不伪造。
- * 已实测字段位置: itemId/title/userNick(卖家昵称)/soldPrice 在 detailParams,
- * price/wantNum/id/seller_id(加密串) 在 clickParam.args, 地区在 exContent.area。
+ * 解析搜索结果单条商品: el.data.item.main.exContent.{title,price[],itemId,userNickName,
+ * picUrl,oriPrice,area,fishTags} + clickParam.args.{publishTime,wantNum,tag} 为主路径,
+ * 兼容历史 detailParams 结构; 字段全部取自真实响应, 不伪造。
  */
 function parseSearchItem(el: any): IdleSearchItem | null {
   if (!el || typeof el !== 'object') return null
@@ -1345,18 +1360,19 @@ function parseSearchItem(el: any): IdleSearchItem | null {
   const ex = main?.exContent || {}
   const dp = ex.detailParams || {}
   const args = main?.clickParam?.args || {}
-  const itemId = String(dp.itemId || args.id || main?.itemId || el?.itemId || '').trim()
+  const itemId = String(ex.itemId || dp.itemId || args.id || main?.itemId || el?.itemId || '').trim()
   if (!itemId || !/^\d+$/.test(itemId)) return null
-  const title = stripHighlight(String(dp.title || main?.title || el?.title || ''))
-  const priceRaw = String(args.price ?? dp.soldPrice ?? main?.price ?? '').trim()
-  const price = /^[\d.]+$/.test(priceRaw) ? priceRaw : ''
+  const title = stripHighlight(String(ex.title || dp.title || main?.title || el?.title || ''))
+  const exPrice = parseExPrice(ex.price)
+  const fallbackPrice = String(args.price ?? dp.soldPrice ?? main?.price ?? '').trim().replace(/[¥￥,\s]/g, '')
+  const price = exPrice || (/^[\d.]+$/.test(fallbackPrice) ? fallbackPrice : '')
   const wantRaw = String(args.wantNum ?? main?.wantNum ?? '').trim()
   const want = /^\d+$/.test(wantRaw) ? wantRaw : ''
-  const sellerNick = stripHighlight(String(dp.userNick || main?.userNick || args.sellerNick || ''))
-  const area = stripHighlight(String(main?.exContent?.area || args.area || ''))
+  const sellerNick = stripHighlight(String(ex.userNickName || dp.userNick || main?.userNick || args.sellerNick || ''))
+  const area = stripHighlight(String(ex.area || args.area || ''))
   // 卖家 uid: 搜索响应为加密串 (不可比对该无明文 uid), 仅原样保留备查
   const sellerId = String(args.seller_id || args.sellerId || main?.sellerId || '').trim()
-  const pic = String(main?.picUrl || dp.picUrl || main?.mainPic || '').trim()
+  const pic = String(ex.picUrl || main?.picUrl || dp.picUrl || main?.mainPic || '').trim()
   const pubTs = String(args.publishTime || '').trim()
   const publishTime = /^\d{12,}$/.test(pubTs) ? new Date(Number(pubTs)).toISOString() : ''
   const tags: string[] = []

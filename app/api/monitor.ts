@@ -99,6 +99,8 @@ export const deleteMonitorTask = (id: number) => useApi().del(`/api/monitor/task
 
 export const runMonitorTask = (id: number) => useApi().post<{ queued: boolean }>(`/api/monitor/tasks/${id}/run`)
 
+export const stopMonitorTask = (id: number) => useApi().post<{ stopped: boolean }>(`/api/monitor/tasks/${id}/stop`)
+
 export const getMonitorRuns = (id: number) => useApi().get<MonitorRun[]>(`/api/monitor/tasks/${id}/runs`)
 
 export interface MonitorResultQuery {

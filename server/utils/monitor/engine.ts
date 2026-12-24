@@ -390,7 +390,8 @@ async function saveRunProgress(db: Db, run: RunRow, patch: Record<string, unknow
   sets.push('not_before = ?')
   params.push(delayMs ? iso(Date.now() + randomBetween(delayMs)) : null)
   params.push(run.id)
-  await db.run(`UPDATE monitor_runs SET ${sets.join(', ')} WHERE id = ?`, params)
+  const r = await db.run(`UPDATE monitor_runs SET ${sets.join(', ')} WHERE id = ? AND status = 'running'`, params)
+  if (r && Number(r.changes) === 0) console.warn(`[monitor] 运行 #${run.id} 状态已变化, 跳过进度写回`)
 }
 
 async function searchStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOutcome> {
@@ -654,12 +655,13 @@ async function itemStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOu
 }
 
 async function finishRun(db: Db, ctx: RunContext, run: RunRow): Promise<void> {
-  await db.run("UPDATE monitor_runs SET status = 'done', stats = ?, finished_at = ?, not_before = NULL WHERE id = ?", [
+  const done = await db.run("UPDATE monitor_runs SET status = 'done', stats = ?, finished_at = ?, not_before = NULL WHERE id = ? AND status = 'running'", [
     JSON.stringify(ctx.stats),
     nowIso(),
     run.id,
   ])
-  await db.run('UPDATE monitor_tasks SET is_running = 0, last_run_at = ?, last_error = ?, consecutive_failures = 0, next_run_at = ?, updated_at = ? WHERE id = ?', [
+  if (!done || Number(done.changes) !== 1) return
+  await db.run('UPDATE monitor_tasks SET is_running = 0, last_run_at = ?, last_error = ?, consecutive_failures = 0, next_run_at = ?, updated_at = ? WHERE id = ? AND is_running = 1', [
     nowIso(),
     '',
     nextRunIso(ctx.task.cron),
@@ -674,13 +676,14 @@ async function finishRun(db: Db, ctx: RunContext, run: RunRow): Promise<void> {
 }
 
 async function failRun(db: Db, ctx: RunContext, run: RunRow, message: string): Promise<void> {
-  pushError(ctx.stats, message)
-  await db.run("UPDATE monitor_runs SET status = 'failed', error = ?, stats = ?, finished_at = ?, not_before = NULL WHERE id = ?", [
+  const failed = await db.run("UPDATE monitor_runs SET status = 'failed', error = ?, stats = ?, finished_at = ?, not_before = NULL WHERE id = ? AND status = 'running'", [
     message.slice(0, 1000),
     JSON.stringify(ctx.stats),
     nowIso(),
     run.id,
   ])
+  if (!failed || Number(failed.changes) !== 1) return
+  pushError(ctx.stats, message)
   const failures = Number(ctx.task.consecutive_failures || 0) + 1
   const paused = failures >= ctx.settings.failureThreshold ? iso(Date.now() + ctx.settings.failurePauseSeconds * 1000) : ctx.task.paused_until
   await db.run(
@@ -839,12 +842,34 @@ export async function queueManualRun(taskId: number): Promise<{ queued: boolean;
   const db = await getDb()
   const task = await db.get<MonitorTaskRow>('SELECT * FROM monitor_tasks WHERE id = ?', [taskId])
   if (!task) throw new Error('监控任务不存在')
+  const next = task.cron ? nextCronTime(task.cron, new Date()) : null
   const claim = await db
-    .run('UPDATE monitor_tasks SET is_running = 1, paused_until = NULL, consecutive_failures = 0, updated_at = ? WHERE id = ? AND is_running = 0', [
+    .run('UPDATE monitor_tasks SET is_running = 1, paused_until = NULL, consecutive_failures = 0, next_run_at = ?, updated_at = ? WHERE id = ? AND is_running = 0', [
+      next ? next.toISOString() : null,
       nowIso(),
       taskId,
     ])
   if (!claim || Number(claim.changes) !== 1) return { queued: false, message: '任务正在运行中, 请等待当前运行结束' }
-  await db.run("INSERT INTO monitor_runs (task_id, trigger_type, status, started_at) VALUES (?, 'manual', 'queued', ?)", [taskId, nowIso()])
+  const triggerType = task.cron ? 'schedule' : 'manual'
+  await db.run('INSERT INTO monitor_runs (task_id, trigger_type, status, started_at) VALUES (?, ?, ?, ?)', [taskId, triggerType, 'queued', nowIso()])
   return { queued: true, message: '已加入执行队列' }
+}
+
+/** 停止当前运行与定时调度 (保留 cron 配置), 再次点击「立即运行」才恢复定时调度。 */
+export async function stopTaskRun(taskId: number): Promise<{ stopped: boolean }> {
+  const db = await getDb()
+  const task = await db.get<{ id: number; name: string }>('SELECT id, name FROM monitor_tasks WHERE id = ?', [taskId])
+  if (!task) throw new Error('监控任务不存在')
+  const runs = await db.all<{ id: number }>("SELECT id FROM monitor_runs WHERE task_id = ? AND status IN ('queued', 'running')", [taskId])
+  const message = '已手动停止运行'
+  const at = nowIso()
+  for (const r of runs) {
+    await db.run(
+      "UPDATE monitor_runs SET status = 'failed', error = ?, finished_at = ?, not_before = NULL, lease_until = NULL WHERE id = ? AND status IN ('queued', 'running')",
+      [message, at, r.id],
+    )
+  }
+  await db.run('UPDATE monitor_tasks SET next_run_at = NULL, is_running = 0, updated_at = ? WHERE id = ?', [at, taskId])
+  await logSystem(db, 'INFO', `市场监控「${task.name}」已停止运行与定时调度`)
+  return { stopped: true }
 }

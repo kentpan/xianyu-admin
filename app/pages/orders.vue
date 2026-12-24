@@ -256,7 +256,7 @@
 </template>
 
 <script setup lang="ts">
-import { getOrders, deleteOrder, batchOrders, refreshOrder, refreshAllOrders, manualShip as manualShipApi, importOrders, exportOrders as exportOrdersApi } from '~/api/orders'
+import { getOrder, getOrders, deleteOrder, batchOrders, refreshOrder, refreshAllOrders, manualShip as manualShipApi, importOrders, exportOrders as exportOrdersApi } from '~/api/orders'
 import type { Order } from '~/api/orders'
 import { getAccounts } from '~/api/accounts'
 import type { AccountLite } from '~/api/accounts'
@@ -419,9 +419,18 @@ function goPage(p: number) {
   reload()
 }
 
-function openDetail(o: Order) {
+async function openDetail(o: Order) {
   detail.value = o
   detailOpen.value = true
+  try {
+    const full = (await getOrder(o.order_id)) as Order & { receiver_fetch_error?: string }
+    Object.assign(o, full)
+    detail.value = full
+    if (full.receiver_fetch_error) toast.error(`收货信息获取失败: ${full.receiver_fetch_error}`)
+  } catch (e: any) {
+    console.error(`[orders] 订单 ${o.order_id} 详情加载失败:`, e)
+    toast.error(e?.message || '订单详情获取失败')
+  }
 }
 
 /** 单订单详情精修: 从闲鱼实查该订单并回写本地库 */
