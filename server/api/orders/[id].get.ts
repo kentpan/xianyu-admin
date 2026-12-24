@@ -1,7 +1,7 @@
 /** GET /api/orders/:id — get one order detail. */
-import { fetchOrderDetail } from '../../../utils/xianyu/mtop'
-import { persistCookieRotation } from '../../../utils/xianyu/cookie-store'
-import { isProxySyncChannelReady, taskChannelTransport } from '../../../utils/xianyu/order-task'
+import { fetchOrderDetail } from '../../utils/xianyu/mtop'
+import { persistCookieRotation } from '../../utils/xianyu/cookie-store'
+import { isProxySyncChannelReady, taskChannelTransport } from '../../utils/xianyu/order-task'
 
 export default defineEventHandler(
   withApi(async (event) => {
