@@ -263,6 +263,7 @@ const SCHEMA: string[] = [
     api_key VARCHAR(255) DEFAULT '',
     base_url VARCHAR(255) DEFAULT 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     enabled INTEGER DEFAULT 1,
+    stream INTEGER DEFAULT 1,
     remark VARCHAR(255) DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -1249,6 +1250,8 @@ const MIGRATIONS: string[] = [
   // (本文件) 从不创建该触发器, 过期判定由查询侧守护 (tasks 领取 / order-task 轮询) 负责 —
   // 存量导入库在此统一移除, 幂等可重复执行。
   `DROP TRIGGER IF EXISTS trg_engine_tasks_expire`,
+  // (v3.0.2) AI 配置流式响应开关; (v3.0.3) 默认开启流式 (1), 仅市场监控 AI 生成分析标准时生效
+  `ALTER TABLE ai_configs ADD COLUMN stream INTEGER DEFAULT 1`,
 ]
 
 const DEFAULT_SETTINGS: { key: string; value: string; description: string }[] = [

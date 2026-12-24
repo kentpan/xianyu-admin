@@ -14,6 +14,7 @@
  * 失败熔断 (原项目 FailureGuard): 连续失败达到阈值即暂停任务一段时间并通知, 手动运行解除暂停。
  */
 import { getDb } from '../db'
+import { D1_FREE_READ_LIMIT, D1_FREE_WRITE_LIMIT, flushD1Usage } from '../d1-metrics'
 import type { MtopTransport } from '../xianyu/mtop'
 import { fetchIdleSearch, type IdleSearchFilter } from '../xianyu/mtop'
 import { isProxySyncChannelReady, taskChannelTransport } from '../xianyu/order-task'
@@ -118,6 +119,22 @@ const TICK_START_LIMIT = 3
 const HISTORY_WINDOW_DAYS = 30
 
 let tickInProgress = false
+let quotaWarnDay = ''
+
+/** 免费层 D1 用量保护阈值 (80%): 留 20% 给正常站点读写, 避免监控把当日额度打满导致全站 D1 拒绝服务。 */
+const D1_QUOTA_GUARD_RATIO = 0.8
+
+async function isD1QuotaNearLimit(db: Db): Promise<boolean> {
+  if (db.driver !== 'd1') return false
+  await flushD1Usage(db).catch((e: any) => console.error(`[monitor] D1 用量落盘失败: ${e?.message || e}`))
+  const day = new Date().toISOString().slice(0, 10)
+  const row = await db.get<{ rows_read: number; rows_written: number }>(
+    'SELECT rows_read, rows_written FROM d1_usage_daily WHERE day = ?',
+    [day],
+  )
+  return Number(row?.rows_read || 0) >= D1_FREE_READ_LIMIT * D1_QUOTA_GUARD_RATIO
+    || Number(row?.rows_written || 0) >= D1_FREE_WRITE_LIMIT * D1_QUOTA_GUARD_RATIO
+}
 
 const iso = (ms: number) => new Date(ms).toISOString()
 const nowIso = () => iso(Date.now())
@@ -768,9 +785,21 @@ export async function monitorTick(budgetMs: number): Promise<MonitorTickResult> 
     const db = await getDb()
     const deadline = Date.now() + budgetMs
     await expireStaleRuns(db)
-    await enqueueDueTasks(db)
-    const queued = await db
-      .all<RunRow>("SELECT id, task_id FROM monitor_runs WHERE status = 'queued' ORDER BY id LIMIT ?", [TICK_START_LIMIT])
+    // 免费层 D1 额度保护: 达到 80% 时不再启动新运行, 已运行任务继续推进收尾
+    const quotaGuard = await isD1QuotaNearLimit(db)
+    if (quotaGuard) {
+      const day = new Date().toISOString().slice(0, 10)
+      if (quotaWarnDay !== day) {
+        quotaWarnDay = day
+        console.warn('[monitor] 当日 D1 免费额度已使用 80%, 暂停启动新监控任务, 已运行任务继续收尾')
+      }
+    } else {
+      await enqueueDueTasks(db)
+    }
+    const queued = quotaGuard
+      ? []
+      : await db
+        .all<RunRow>("SELECT id, task_id FROM monitor_runs WHERE status = 'queued' ORDER BY id LIMIT ?", [TICK_START_LIMIT])
     for (const q of queued) {
       const claimed = await db
         .run("UPDATE monitor_runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'", [nowIso(), q.id])

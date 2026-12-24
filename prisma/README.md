@@ -40,8 +40,25 @@
     文件，须把所有尚未发布的升级内容合并进同一个 `sql-upgrade-v<当前版本号>.sql`（并删除
     中间版本文件），版本号与 `package.json` 保持一致。合并动作本身无需再次升级版本号或
     另建 upgrade SQL；合并后的整文件仍须满足规则 3 的幂等要求。
+12. **生成前检查未提交改动中的 upgrade SQL。** 生成 `sql-upgrade-v<版本号>.sql` 前必须先检查
+    当前代码是否有未提交改动，并确认未提交改动中是否包含 `sql-upgrade-v*.sql`；若存在未提交的
+    upgrade SQL，必须将其内容合并进最新版本号的新 upgrade SQL 中并删除旧的 upgrade SQL，
+    不得让多个未提交/未发布的 upgrade 文件并存。规则 11 与规则 12 须一并执行；合并动作本身
+    无需再次升级版本号或另建 upgrade SQL，合并后的整文件仍须满足规则 3 的幂等要求。
 
 ## 发版记录
+
+- **v3.0.3**（AI 配置流式响应默认开启）：
+  - 变更摘要：经确认 Cloudflare Pages（workerd）支持标准 Web ReadableStream / SSE 出站读取，且网络等待不计入免费套餐 10ms CPU 限额，`ai_configs.stream` 默认值改为 `1`（默认开启流式，用于市场监控「AI 生成分析标准」避免慢速推理模型触发网关 520）；用户仍可在 AI 配置弹窗手动关闭。自动回复链路不受影响。
+  - 迁移文件：`prisma/sql-upgrade-v3.0.3.sql`（含合并自 v3.0.2 的 `ALTER TABLE ai_configs ADD COLUMN stream INTEGER DEFAULT 0;`，以及幂等 `UPDATE ai_configs SET stream = 1 WHERE stream = 0;`）；`d1-schema.sql` / `schema.ts` 默认值为 1。
+  - 数据迁移说明：仅将存量配置默认切为流式，不触碰密钥/账号数据。
+  - 验证结果：本地 SQLite 已应用，`PRAGMA integrity_check` 为 ok；SSE 桩服务实测流式累加正文正常。
+
+- **v3.0.2**（AI 配置流式响应开关）：
+  - 变更摘要：`ai_configs` 新增列 `stream INTEGER DEFAULT 0`（默认关闭，非流式响应），供市场监控 AI 生成分析标准按需启用流式输出；自动回复链路不受影响。
+  - 迁移文件：已按规则 11/12 合并至 `prisma/sql-upgrade-v3.0.3.sql`，`prisma/sql-upgrade-v3.0.2.sql` 已删除（D1 侧由部署工作流幂等过滤后执行，本地 SQLite 由 `initSchema` 列探测保证）。
+  - 数据迁移说明：无业务数据迁移；存量配置 `stream` 默认为 0（非流式）。
+  - 验证结果：本地 SQLite `ai_configs` 已含 `stream` 列（默认 0），`PRAGMA integrity_check` 为 ok；`nuxt build` 客户端/服务端编译通过；以本地 SSE 桩服务实测 `generateCriteria` 的 `stream=false`（非流式）与 `stream=true`（SSE 累加正文、忽略 reasoning_content）两条路径均正常返回；上游真实接口当前处于频道限流（429），流式模式对真实上游的端到端生成尚待限流恢复后验证。
 
 - **v3.0.1**（市场监控，移植 ai-goofish-monitor）：
   - 变更摘要：

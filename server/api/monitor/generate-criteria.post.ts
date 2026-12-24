@@ -13,12 +13,12 @@ export default defineEventHandler(
     const db = await getDb()
     const aiConfigId = Math.round(Number(body.ai_config_id) || 0)
     const cfg = aiConfigId > 0
-      ? await db.get<{ id: number; name: string; model_name: string; api_key: string; base_url: string; enabled: number }>(
-          'SELECT id, name, model_name, api_key, base_url, enabled FROM ai_configs WHERE id = ?',
+      ? await db.get<{ id: number; name: string; model_name: string; api_key: string; base_url: string; enabled: number; stream: number }>(
+          'SELECT id, name, model_name, api_key, base_url, enabled, stream FROM ai_configs WHERE id = ?',
           [aiConfigId],
         )
-      : await db.get<{ id: number; name: string; model_name: string; api_key: string; base_url: string; enabled: number }>(
-          "SELECT id, name, model_name, api_key, base_url, enabled FROM ai_configs WHERE enabled = 1 AND api_key != '' ORDER BY id LIMIT 1",
+      : await db.get<{ id: number; name: string; model_name: string; api_key: string; base_url: string; enabled: number; stream: number }>(
+          "SELECT id, name, model_name, api_key, base_url, enabled, stream FROM ai_configs WHERE enabled = 1 AND api_key != '' ORDER BY id LIMIT 1",
         )
     if (!cfg) throw new ApiError(400, aiConfigId > 0 ? '所选 AI 配置不存在' : '未配置可用的 AI 配置 — 请先在「AI配置」页添加')
     if (!Number(cfg.enabled)) throw new ApiError(400, `AI 配置「${cfg.name}」已停用`)
@@ -27,7 +27,7 @@ export default defineEventHandler(
       throw new ApiError(400, `AI 配置「${cfg.name}」为 DashScope 应用地址, 需要 OpenAI 兼容接口 (chat/completions)`)
     }
     const criteria = await generateCriteria(
-      { id: cfg.id, name: cfg.name, model_name: cfg.model_name, api_key: cfg.api_key, base_url: cfg.base_url },
+      { id: cfg.id, name: cfg.name, model_name: cfg.model_name, api_key: cfg.api_key, base_url: cfg.base_url, stream: !!Number(cfg.stream) },
       description,
     )
     return ok({ criteria, ai_config_id: cfg.id }, '分析标准已生成')

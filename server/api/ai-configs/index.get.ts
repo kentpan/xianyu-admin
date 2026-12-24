@@ -31,7 +31,7 @@ export default defineEventHandler(
     const offset = (page - 1) * pageSize
 
     const rows = await db.all<any>(
-      `SELECT id, name, model_name, base_url, enabled, remark, created_at, updated_at,
+      `SELECT id, name, model_name, base_url, enabled, stream, remark, created_at, updated_at,
         CASE WHEN IFNULL(api_key, '') != '' THEN 1 ELSE 0 END AS has_api_key
        FROM ai_configs
        ${whereSql}
@@ -39,7 +39,10 @@ export default defineEventHandler(
        LIMIT ? OFFSET ?`,
       [...params, pageSize, offset],
     )
-    for (const r of rows) r.api_key_masked = !!r.has_api_key
+    for (const r of rows) {
+      r.api_key_masked = !!r.has_api_key
+      r.stream = !!Number(r.stream)
+    }
 
     return ok({ data: rows, total, page, pageSize })
   }),

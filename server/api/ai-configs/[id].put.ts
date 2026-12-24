@@ -19,6 +19,7 @@ export default defineEventHandler(
     const base_url =
       (body.base_url ?? '').toString().trim() || 'https://dashscope.aliyuncs.com/compatible-mode/v1'
     const enabled = body.enabled === 0 || body.enabled === false ? 0 : 1
+    const stream = body.stream === 0 || body.stream === false ? 0 : 1
     const remark = (body.remark ?? '').toString().trim().slice(0, 255)
 
     const incomingKey = (body.api_key ?? '').toString().trim()
@@ -26,10 +27,10 @@ export default defineEventHandler(
 
     await db.run(
       `UPDATE ai_configs SET
-         name = ?, model_name = ?, api_key = ?, base_url = ?, enabled = ?, remark = ?,
+         name = ?, model_name = ?, api_key = ?, base_url = ?, enabled = ?, stream = ?, remark = ?,
          updated_at = CURRENT_TIMESTAMP
        WHERE id = ?`,
-      [name, model_name, api_key, base_url, enabled, remark, id],
+      [name, model_name, api_key, base_url, enabled, stream, remark, id],
     )
     return ok({ id }, 'AI 配置已更新')
   }),

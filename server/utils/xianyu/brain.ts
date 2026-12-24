@@ -1395,6 +1395,8 @@ function extractAiContent(json: any): string {
   return ''
 }
 
+const AI_TIMEOUT_MS = 180_000
+
 /** AI 服务调用分派: Gemini(模型名含 gemini) / DashScope 应用(base_url 含 /apps/) / OpenAI 兼容(默认)。 */
 async function callAiApi(
   baseUrlRaw: string,
@@ -1448,10 +1450,13 @@ async function callOpenAiCompatibleApi(
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
       body: request_body,
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(AI_TIMEOUT_MS),
     })
   } catch (e: any) {
-    return { text: '', debug: debug({ error: `网络请求失败: ${e?.message || '超时/DNS/连接错误'}` }) }
+    const cause = [e?.cause?.code, e?.cause?.message].filter(Boolean).join(': ')
+    const msg = `网络请求失败: ${e?.message || '超时/DNS/连接错误'}${cause ? ` (${cause})` : ''}`
+    logWarn(`AI 接口网络请求失败 ${url}: ${msg}`)
+    return { text: '', debug: debug({ error: msg }) }
   }
   const raw = await res.text().catch(() => '')
   let json: any = null
@@ -1481,7 +1486,7 @@ async function callGeminiApi(model: string, apiKey: string, systemPrompt: string
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: request_body,
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(AI_TIMEOUT_MS),
   })
   const raw = await res.text().catch(() => '')
   let json: any = null
@@ -1515,7 +1520,7 @@ async function callDashscopeAppApi(baseUrl: string, apiKey: string, systemPrompt
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
     body: request_body,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(AI_TIMEOUT_MS),
   })
   const raw = await res.text().catch(() => '')
   let json: any = null

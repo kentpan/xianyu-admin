@@ -15,9 +15,11 @@ export interface MonitorAiConfig {
   model_name: string
   api_key: string
   base_url: string
+  /** 流式响应开关 (ai_configs.stream), 默认开启 = SSE 流式响应 */
+  stream?: boolean
 }
 
-const ANALYSIS_TIMEOUT_MS = 90_000
+const ANALYSIS_TIMEOUT_MS = 180_000
 const CRITERIA_TIMEOUT_MS = 180_000
 const ANALYSIS_MAX_TOKENS = 4000
 const CRITERIA_MAX_TOKENS = 8192
@@ -57,7 +59,10 @@ async function chatCompletions(
       signal: AbortSignal.timeout(opts.timeoutMs),
     })
   } catch (e: any) {
-    return { ok: false, text: '', status: 0, error: `AI 接口请求失败: ${e?.message || e}`, retryable: true }
+    const cause = [e?.cause?.code, e?.cause?.message].filter(Boolean).join(': ')
+    const msg = `AI 接口请求失败: ${e?.message || e}${cause ? ` (${cause})` : ''}`
+    console.error(`[monitor] ${msg} — ${url}`)
+    return { ok: false, text: '', status: 0, error: msg, retryable: true }
   }
   const raw = await res.text().catch((e: any) => {
     console.error(`[monitor] AI 接口响应读取失败: ${e?.message || e}`)
@@ -78,6 +83,84 @@ async function chatCompletions(
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((c: any) => String(c?.text ?? '')).join('') : ''
   if (!text.trim()) return { ok: false, text: '', status: res.status, error: 'AI 接口返回空内容', retryable: true }
   return { ok: true, text, status: res.status, error: '', retryable: false }
+}
+
+/**
+ * 流式 chat/completions: 供长输出场景 (生成分析标准) 使用。
+ * 慢速推理模型在非流式下一次吐完正文可能超过网关空闲超时 (Cloudflare 520),
+ * 流式持续输出可让网关保持连接, 并实时累加 delta.content (忽略 reasoning_content)。
+ */
+async function chatCompletionsStream(
+  cfg: MonitorAiConfig,
+  messages: Array<Record<string, any>>,
+  opts: { temperature: number; maxTokens: number; timeoutMs: number },
+): Promise<ChatResult> {
+  const url = chatUrl(cfg)
+  const body = { model: cfg.model_name, messages, temperature: opts.temperature, max_tokens: opts.maxTokens, stream: true }
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.api_key}` },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(opts.timeoutMs),
+    })
+  } catch (e: any) {
+    const cause = [e?.cause?.code, e?.cause?.message].filter(Boolean).join(': ')
+    const msg = `AI 接口请求失败: ${e?.message || e}${cause ? ` (${cause})` : ''}`
+    console.error(`[monitor] ${msg} — ${url}`)
+    return { ok: false, text: '', status: 0, error: msg, retryable: true }
+  }
+  if (!res.ok) {
+    const raw = await res.text().catch((e: any) => {
+      console.error(`[monitor] AI 接口响应读取失败: ${e?.message || e}`)
+      return ''
+    })
+    let json: any = null
+    try { json = JSON.parse(raw) } catch { json = null }
+    const msg = String(json?.error?.message || json?.message || raw || `HTTP ${res.status}`).slice(0, 300)
+    return { ok: false, text: '', status: res.status, error: `AI 接口报错 (HTTP ${res.status}): ${msg}`, retryable: res.status === 429 || res.status >= 500 }
+  }
+  if (!res.body) return { ok: false, text: '', status: res.status, error: 'AI 接口未返回流式响应', retryable: true }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let content = ''
+  let done = false
+  try {
+    while (!done) {
+      const { value, done: streamDone } = await reader.read()
+      if (streamDone) break
+      buffer += decoder.decode(value, { stream: true })
+      let idx: number
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (payload === '[DONE]') { done = true; break }
+        if (!payload) continue
+        try {
+          const chunk = JSON.parse(payload)
+          if (chunk?.error) {
+            return { ok: false, text: '', status: res.status, error: `AI 接口报错: ${String(chunk.error?.message || JSON.stringify(chunk.error)).slice(0, 300)}`, retryable: false }
+          }
+          const delta = chunk?.choices?.[0]?.delta
+          if (typeof delta?.content === 'string') content += delta.content
+          else if (Array.isArray(delta?.content)) content += delta.content.map((p: any) => String(p?.text ?? '')).join('')
+        } catch (e: any) {
+          console.error(`[monitor] AI 流式响应解析失败: ${e?.message || e}`)
+        }
+      }
+    }
+  } catch (e: any) {
+    return { ok: false, text: '', status: res.status, error: `AI 流式读取失败: ${e?.message || e}`, retryable: true }
+  } finally {
+    reader.releaseLock()
+  }
+  if (!content.trim()) return { ok: false, text: '', status: res.status, error: 'AI 接口返回空内容', retryable: true }
+  return { ok: true, text: content, status: res.status, error: '', retryable: false }
 }
 
 function isJsonModeUnsupported(message: string): boolean {
@@ -195,12 +278,18 @@ export async function analyzeWithAi(
 /** AI 生成分析标准 (原项目 prompt_utils.generate_criteria): 仿参考范例按购买需求定制。 */
 export async function generateCriteria(cfg: MonitorAiConfig, description: string): Promise<string> {
   const prompt = CRITERIA_GENERATION_PROMPT.replace('{reference_text}', CRITERIA_REFERENCE_EXAMPLE).replace('{user_description}', description)
-  const r = await chatCompletions(cfg, [{ role: 'user', content: prompt }], {
-    temperature: 0.5,
-    maxTokens: CRITERIA_MAX_TOKENS,
-    timeoutMs: CRITERIA_TIMEOUT_MS,
-    jsonMode: false,
-  })
+  const r = cfg.stream === false
+    ? await chatCompletions(cfg, [{ role: 'user', content: prompt }], {
+        temperature: 0.5,
+        maxTokens: CRITERIA_MAX_TOKENS,
+        timeoutMs: CRITERIA_TIMEOUT_MS,
+        jsonMode: false,
+      })
+    : await chatCompletionsStream(cfg, [{ role: 'user', content: prompt }], {
+        temperature: 0.5,
+        maxTokens: CRITERIA_MAX_TOKENS,
+        timeoutMs: CRITERIA_TIMEOUT_MS,
+      })
   if (!r.ok) throw new Error(`生成分析标准失败: ${r.error}`)
   const stripped = r.text.replace(THINK_BLOCK_RE, '').trim()
   if (UNCLOSED_THINK_RE.test(stripped)) {

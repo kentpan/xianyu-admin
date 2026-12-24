@@ -42,6 +42,7 @@
                 <th>API 地址</th>
                 <th>API Key</th>
                 <th>状态</th>
+                <th>流式响应</th>
                 <th>备注</th>
                 <th>更新时间</th>
                 <th class="text-right">操作</th>
@@ -76,6 +77,13 @@
                     <span class="w-1.5 h-1.5 rounded-full" :class="Number(c.enabled) ? 'bg-brand-500' : 'bg-slate-400'" />
                     {{ Number(c.enabled) ? '启用中' : '已停用' }}
                   </button>
+                </td>
+                <td>
+                  <span class="badge" :class="Number(c.stream)
+                    ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300'
+                    : 'bg-slate-100 text-slate-500 dark:bg-slate-700 dark:text-slate-300'">
+                    {{ Number(c.stream) ? '流式' : '非流式' }}
+                  </span>
                 </td>
                 <td class="max-w-[180px]">
                   <p class="truncate text-slate-500 dark:text-slate-400" :title="c.remark">{{ c.remark || '—' }}</p>
@@ -147,6 +155,13 @@
             <span class="block mt-0.5 text-slate-400">停用后所有引用此配置的自动回复将暂停 AI 接管</span>
           </span>
         </label>
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <p class="font-medium text-slate-700 dark:text-slate-300">流式响应</p>
+            <p class="mt-0.5 text-slate-400">仅用于市场监控「AI 生成分析标准」；默认开启（SSE 流式，避免慢速推理模型被网关判 520），关闭则走非流式。自动回复不受影响。</p>
+          </div>
+          <ToggleSwitch v-model="form.stream" />
+        </div>
         <div class="pt-2 border-t border-slate-100 dark:border-slate-700">
           <label class="label">连通性测试</label>
           <div class="flex gap-2">
@@ -223,7 +238,7 @@ const testingId = ref(0)
 const modalOpen = ref(false)
 const editing = ref(false)
 const editingId = ref(0)
-const form = ref<any>({ name: '', model_name: 'qwen-plus', api_key: '', api_key_masked: false, base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', enabled: true, remark: '' })
+const form = ref<any>({ name: '', model_name: 'qwen-plus', api_key: '', api_key_masked: false, base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', enabled: true, stream: true, remark: '' })
 const testMessage = ref('')
 const testing = ref(false)
 const testReply = ref('')
@@ -280,7 +295,7 @@ function openCreate() {
   testReply.value = ''
   testError.value = ''
   testDebug.value = null
-  form.value = { name: '', model_name: 'qwen-plus', api_key: '', api_key_masked: false, base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', enabled: true, remark: '' }
+  form.value = { name: '', model_name: 'qwen-plus', api_key: '', api_key_masked: false, base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', enabled: true, stream: true, remark: '' }
   modalOpen.value = true
 }
 
@@ -297,6 +312,7 @@ function openEdit(c: AiConfig) {
     api_key_masked: !!c.api_key_masked,
     base_url: c.base_url,
     enabled: !!Number(c.enabled),
+    stream: !!Number(c.stream),
     remark: c.remark || '',
   }
   modalOpen.value = true
@@ -315,6 +331,7 @@ async function save() {
       api_key: form.value.api_key,
       base_url: form.value.base_url.trim() || 'https://dashscope.aliyuncs.com/compatible-mode/v1',
       enabled: form.value.enabled,
+      stream: !!form.value.stream,
       remark: form.value.remark.trim(),
     }
     if (editing.value) {
@@ -342,6 +359,7 @@ async function toggleEnabled(c: AiConfig) {
       api_key: '',
       base_url: c.base_url,
       enabled: next,
+      stream: !!Number(c.stream),
       remark: c.remark || '',
     })
     toast.success(next ? `「${c.name}」已启用` : `「${c.name}」已停用`)

@@ -778,8 +778,6 @@ const form = reactive({
   cron: '',
 })
 
-const activeLoading = computed(() => (activeTab.value === 'tasks' ? loading : activeTab.value === 'overview' ? overviewLoading : trendLoading))
-
 function switchTab(tab: MonitorTab) {
   if (activeTab.value === tab) return
   activeTab.value = tab
@@ -1054,6 +1052,7 @@ async function saveSettings() {
 
 const trends = ref<OrderTrends>({ days: [], metrics: { totals: { all: 0, paid: 0, received: 0, refunded: 0 }, week: { all: 0, paid: 0, received: 0, refunded: 0, revenue: 0 } }, other_total: 0 })
 const trendLoading = ref(false)
+const activeLoading = computed(() => (activeTab.value === 'tasks' ? loading.value : activeTab.value === 'overview' ? overviewLoading.value : trendLoading.value))
 const trendOtherTotal = ref(0)
 let trendsLoaded = false
 
@@ -1248,11 +1247,12 @@ async function runHotSync() {
 }
 
 onMounted(() => {
+  // 表单选项与当前 tab 数据在挂载时一并加载: 全局「新建监控任务」按钮在任意 tab 可用
+  loadOptions()
   // 通知/跳转携带 task_id 时直接落在监控任务 tab 并高亮该任务
   if (route.query.task_id) {
     activeTab.value = 'tasks'
     load()
-    loadOptions()
   } else {
     loadOverview()
   }

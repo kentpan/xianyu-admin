@@ -9,6 +9,8 @@ export interface AiConfig {
   api_key_masked?: boolean
   base_url: string
   enabled: number
+  /** 流式响应开关 (默认开启 = SSE 流式), 仅市场监控 AI 生成分析标准时生效 */
+  stream?: boolean | number
   remark: string
   created_at?: string
   updated_at?: string
@@ -27,6 +29,7 @@ export interface SaveAiConfigPayload {
   api_key?: string
   base_url?: string
   enabled?: boolean | number
+  stream?: boolean | number
   remark?: string
 }
 

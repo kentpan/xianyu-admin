@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS ai_configs (
     api_key VARCHAR(255) DEFAULT '',
     base_url VARCHAR(255) DEFAULT 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     enabled INTEGER DEFAULT 1,
+    stream INTEGER DEFAULT 1,
     remark VARCHAR(255) DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
