@@ -120,6 +120,13 @@ for (const raw of stmts) {
     const type = create[1].toUpperCase()
     const name = unquote(create[3])
     if (remoteByKey.has(`${type.toLowerCase()}:${name}`)) { skipped.push(`CREATE ${type} ${name} → 远端已存在`); continue }
+    // 索引/触发器/视图挂在表上: 目标表远端不存在时剔除 (随后执行的"Apply D1 schema"全量
+    // 建表语句自带完整列与索引; 若在此先执行会因表不存在/缺列直接报错, 反过来炸掉部署)。
+    // CREATE TABLE 不受影响 —— 远端没有就该建。
+    if (type !== 'TABLE') {
+      const onTable = head.slice(create[0].length).match(/^\s*ON\s+("[^"]+"|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)/i)
+      if (onTable && !remoteTables.has(unquote(onTable[1]))) { skipped.push(`CREATE ${type} ${name} → 目标表远端不存在 (由全量 schema 建表时一并创建)`); continue }
+    }
     kept.push(create[2] ? head : head.replace(/^CREATE\s+(?:UNIQUE\s+|TEMP\s+|TEMPORARY\s+)*(TABLE|INDEX|VIEW|TRIGGER)\s+/i, (m, t) => m.trim().replace(/\s+$/, '') + ' IF NOT EXISTS '))
     continue
   }
@@ -129,6 +136,9 @@ for (const raw of stmts) {
     const table = unquote(alter[1])
     const col = unquote(alter[2])
     if (remoteTables.has(table) && remoteColumns(table).has(col)) { skipped.push(`ALTER TABLE ${table} ADD ${col} → 远端已有该列`); continue }
+    // 目标表远端不存在 (全新库首次部署): 剔除 ADD COLUMN, 表由后续全量 schema 按目标
+    // 结构建表时天然包含该列, 否则 upgrade 先跑会报 no such table 炸掉部署。
+    if (!remoteTables.has(table)) { skipped.push(`ALTER TABLE ${table} ADD ${col} → 目标表远端不存在 (由全量 schema 建表时一并创建)`); continue }
     kept.push(head)
     continue
   }

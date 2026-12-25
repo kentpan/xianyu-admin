@@ -51,13 +51,14 @@
 - **v3.0.5**（监控抓取与 AI 分析分离）：
   - 变更摘要：`monitor_results` 新增列 `page_no INTEGER DEFAULT 0`（搜索页码, 增量抓取依据）、`review_status VARCHAR(16) DEFAULT ''`（人工标识: `''` 未处理 / `'rejected'` 不推荐; 隐藏复用既有 `status='hidden'`）、`analysis_status VARCHAR(16) DEFAULT 'pending'`（AI 队列状态: `'pending'`/`'analyzed'`）；新增索引 `idx_monitor_results_queue(task_id, analysis_status, id)`。
   - 流程变更：搜索命中商品直接入库（UNIQUE(task_id,item_id) 去重, 冲突仅刷新 last_seen_at/价格, 不覆盖人工标识与分析结果）；AI 分析改为从结果表队列逐件分析（未分析且未人工标识）；每次运行从库中已入库最大页 +1 增量抓取, `max_pages` 作为库中总页数上限；`monitor_run_items` 在监控链路中不再写入（表保留, 订单等其它功能未使用）; 运行 stats 新增 `total_results`（在库结果总数）。
-  - 迁移文件：`prisma/sql-upgrade-v3.0.5.sql`（3 个幂等 ADD COLUMN + 1 个 CREATE INDEX, 无数据回填；存量行 analysis_status 默认 pending 会由 AI 队列自动补分析）。
+  - 迁移文件：按规则 11/12 将 v3.0.4 内容（`idx_monitor_runs_status` 索引）合并进 `prisma/sql-upgrade-v3.0.5.sql`，`prisma/sql-upgrade-v3.0.4.sql` 已删除（D1 侧由部署工作流幂等过滤后执行，本地 SQLite 由 initSchema/ensureAppSchema 保证）。文件内语句顺序即执行顺序：先建 `idx_monitor_runs_status`（仅引用旧列），再 ADD 三列，最后建引用新列的 `idx_monitor_results_queue`。
+  - 部署流程修复（本次报错根因）：`pages-deploy.yml` 中 `Apply versioned SQL upgrade` 原排在 `Apply D1 schema`（全量）之后 —— 全量步骤的 `CREATE TABLE IF NOT EXISTS` 对旧表跳过建表，但新索引引用本版本才新增的列，升级步骤还没跑到就先报 `no such column` 终止部署。已把版本化升级步骤移到全量 schema 之前；配套 `d1-upgrade-filter.mjs` 增强：目标表远端不存在时剔除 ALTER ADD COLUMN 与表级索引语句（表随后由全量 schema 按目标结构建齐），保证全新库首次部署同样安全。
   - 数据迁移说明：无删除/改写存量数据。
   - 验证结果：本地 SQLite 已应用（列探测 + 索引创建 + `PRAGMA integrity_check` ok）；队列查询 `EXPLAIN QUERY PLAN` 走 `idx_monitor_results_queue`；引擎重构后 `npm run build` 通过。
 
 - **v3.0.4**（D1 读取行数优化）：
   - 变更摘要：`monitor_runs` 新增索引 `idx_monitor_runs_status(status, id)`。监控 tick 热路径（代理每 10~60s 触发的 `WHERE status='queued'/'running' ORDER BY id` 与 `expireStaleRuns` 的 `status='running'` 条件更新）此前因 status 无索引全表扫描，是当日 D1 读取行数的主要来源；加索引后走索引范围扫描。
-  - 迁移文件：`prisma/sql-upgrade-v3.0.4.sql`（仅幂等 `CREATE INDEX IF NOT EXISTS`，无数据迁移）。
+  - 迁移文件：`prisma/sql-upgrade-v3.0.4.sql`（仅幂等 `CREATE INDEX IF NOT EXISTS`，无数据迁移；后按规则 11/12 合并进 v3.0.5，文件已删除）。
   - 数据迁移说明：无业务数据迁移。
   - 配套代码优化（无 schema 变更）：监控 tick 以 1/180 概率低频清理 7 天前完成运行的 `monitor_runs`/`monitor_run_items` 与 1 小时前终态 `engine_tasks`；`browserFetchTask` 等待轮询间隔 400ms→1s；`/api/engine/tasks` 领取端点移除每 3s 重复的过期扫描 UPDATE（领取查询已带时间过滤，过期标记由后台任务分发入口的 `sweepStaleTasks` 统一完成）。
   - 验证结果：本地 SQLite 应用迁移后 `EXPLAIN QUERY PLAN` 确认 tick 各 status 查询走 `idx_monitor_runs_status`；`PRAGMA integrity_check` ok；清理函数在内存库验证仅删除 7 天前终态运行/明细与 1 小时前终态任务行。
