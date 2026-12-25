@@ -16,7 +16,8 @@ export default defineEventHandler(
       params.push(taskId)
     }
     if (q.recommended === '1' || q.recommended === '0') {
-      where.push('is_recommended = ?')
+      // 有效结论 = 人工标识 (review_status) 优先, 其次 AI 判定 (is_recommended)
+      where.push(`(CASE WHEN review_status = 'recommended' THEN 1 WHEN review_status = 'rejected' THEN 0 ELSE is_recommended END) = ?`)
       params.push(Number(q.recommended))
     }
     const source = String(q.source || '')
@@ -40,7 +41,10 @@ export default defineEventHandler(
     const limit = Math.min(Math.max(Number(q.limit) || 24, 1), 100)
     const total = await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM monitor_results ${whereSql}`, params)
     const rows = await db.all<Record<string, any>>(
-      `SELECT * FROM monitor_results ${whereSql} ORDER BY is_recommended DESC, last_seen_at DESC, id DESC LIMIT ? OFFSET ?`,
+      `SELECT * FROM monitor_results ${whereSql}
+       ORDER BY (CASE WHEN review_status = 'recommended' THEN 3 WHEN review_status = 'rejected' THEN 0 ELSE is_recommended END) DESC,
+                last_seen_at DESC, id DESC
+       LIMIT ? OFFSET ?`,
       [...params, limit, (page - 1) * limit],
     )
     const parse = (text: unknown, fallback: unknown) => {

@@ -48,6 +48,13 @@
 
 ## 发版记录
 
+- **v3.0.5**（监控抓取与 AI 分析分离）：
+  - 变更摘要：`monitor_results` 新增列 `page_no INTEGER DEFAULT 0`（搜索页码, 增量抓取依据）、`review_status VARCHAR(16) DEFAULT ''`（人工标识: `''` 未处理 / `'rejected'` 不推荐; 隐藏复用既有 `status='hidden'`）、`analysis_status VARCHAR(16) DEFAULT 'pending'`（AI 队列状态: `'pending'`/`'analyzed'`）；新增索引 `idx_monitor_results_queue(task_id, analysis_status, id)`。
+  - 流程变更：搜索命中商品直接入库（UNIQUE(task_id,item_id) 去重, 冲突仅刷新 last_seen_at/价格, 不覆盖人工标识与分析结果）；AI 分析改为从结果表队列逐件分析（未分析且未人工标识）；每次运行从库中已入库最大页 +1 增量抓取, `max_pages` 作为库中总页数上限；`monitor_run_items` 在监控链路中不再写入（表保留, 订单等其它功能未使用）; 运行 stats 新增 `total_results`（在库结果总数）。
+  - 迁移文件：`prisma/sql-upgrade-v3.0.5.sql`（3 个幂等 ADD COLUMN + 1 个 CREATE INDEX, 无数据回填；存量行 analysis_status 默认 pending 会由 AI 队列自动补分析）。
+  - 数据迁移说明：无删除/改写存量数据。
+  - 验证结果：本地 SQLite 已应用（列探测 + 索引创建 + `PRAGMA integrity_check` ok）；队列查询 `EXPLAIN QUERY PLAN` 走 `idx_monitor_results_queue`；引擎重构后 `npm run build` 通过。
+
 - **v3.0.4**（D1 读取行数优化）：
   - 变更摘要：`monitor_runs` 新增索引 `idx_monitor_runs_status(status, id)`。监控 tick 热路径（代理每 10~60s 触发的 `WHERE status='queued'/'running' ORDER BY id` 与 `expireStaleRuns` 的 `status='running'` 条件更新）此前因 status 无索引全表扫描，是当日 D1 读取行数的主要来源；加索引后走索引范围扫描。
   - 迁移文件：`prisma/sql-upgrade-v3.0.4.sql`（仅幂等 `CREATE INDEX IF NOT EXISTS`，无数据迁移）。

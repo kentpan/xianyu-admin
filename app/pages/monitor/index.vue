@@ -679,7 +679,7 @@
               <span class="badge" :class="runStatusClass(r.status)">{{ runStatusLabel(r.status) }}</span>
               <span class="text-slate-500">{{ r.trigger_type === 'schedule' ? '定时触发' : '手动运行' }} · {{ formatTime(r.started_at) }}</span>
             </div>
-            <span class="text-slate-500">搜索 {{ r.stats.found ?? 0 }} 件 · 新商品 {{ r.stats.new_items ?? 0 }} · 分析 {{ r.stats.analyzed ?? 0 }} · 推荐 <span class="text-emerald-600">{{ r.stats.recommended ?? 0 }}</span> · 失败 {{ r.stats.failed ?? 0 }}</span>
+            <span class="text-slate-500">搜索 {{ r.stats.found ?? 0 }} 件 · 入库 {{ r.stats.new_items ?? 0 }} · 在库 {{ r.stats.total_results ?? 0 }} 条 · 分析 {{ r.stats.analyzed ?? 0 }} · 推荐 <span class="text-emerald-600">{{ r.stats.recommended ?? 0 }}</span> · 失败 {{ r.stats.failed ?? 0 }}</span>
           </div>
           <p v-if="r.error" class="text-rose-500 mt-2 whitespace-pre-wrap break-all">{{ r.error }}</p>
           <ul v-if="extraRunErrors(r).length" class="text-slate-500 mt-2 space-y-0.5">

@@ -72,6 +72,9 @@ export interface MonitorResult {
   analysis: Record<string, any>
   notified: boolean
   status: 'active' | 'hidden' | 'expired'
+  page_no: number
+  review_status: '' | 'recommended' | 'rejected'
+  analysis_status: 'pending' | 'analyzed'
   first_seen_at: string
   last_seen_at: string
 }
@@ -124,6 +127,14 @@ export const getMonitorResults = (query: MonitorResultQuery = {}) => {
 
 export const updateMonitorResultStatus = (id: number, status: string) =>
   useApi().put(`/api/monitor/results/${id}/status`, { status })
+
+/** 人工标识监控结果: action = recommended (人工推荐) / rejected (人工不推荐) / reset (取消标识)。 */
+export const reviewMonitorResult = (id: number, action: 'recommended' | 'rejected' | 'reset') =>
+  useApi().post(`/api/monitor/results/${id}/review`, { action })
+
+/** 人工单件 AI 分析 (详情 + 卖家主页 + AI 判定), 结果写回该行。 */
+export const analyzeMonitorResult = (id: number) =>
+  useApi().post(`/api/monitor/results/${id}/analyze`, {})
 
 export const deleteMonitorResult = (id: number) => useApi().del(`/api/monitor/results/${id}`)
 

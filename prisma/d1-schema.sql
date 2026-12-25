@@ -673,6 +673,9 @@ CREATE TABLE IF NOT EXISTS monitor_results (
   analysis TEXT DEFAULT '{}',
   notified INTEGER DEFAULT 0,
   status VARCHAR(16) NOT NULL DEFAULT 'active',
+  page_no INTEGER DEFAULT 0,
+  review_status VARCHAR(16) DEFAULT '',
+  analysis_status VARCHAR(16) DEFAULT 'pending',
   first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(task_id, item_id)
@@ -850,6 +853,7 @@ CREATE INDEX IF NOT EXISTS idx_monitor_runs_status ON monitor_runs(status, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_runs_task ON monitor_runs(task_id, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_run_items_run ON monitor_run_items(run_id, stage, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_results_task ON monitor_results(task_id, is_recommended, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_monitor_results_queue ON monitor_results(task_id, analysis_status, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_snap_task_day ON monitor_price_snapshots(task_id, snapshot_day);
 CREATE INDEX IF NOT EXISTS idx_qrlogin_user ON qr_login_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_settle_user ON settlement_records(user_id);

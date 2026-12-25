@@ -78,21 +78,13 @@ interface RunRow {
   stats: string
 }
 
-interface RunItemRow {
-  id: number
-  item_id: string
-  stage: number
-  basic: string
-  detail: string
-  seller: string
-}
-
 interface RunStats {
   found: number
   new_items: number
   analyzed: number
   recommended: number
   failed: number
+  total_results: number
   errors: string[]
 }
 
@@ -424,6 +416,7 @@ function parseStats(text: string | null | undefined): RunStats {
     analyzed: Number(parsed.analyzed) || 0,
     recommended: Number(parsed.recommended) || 0,
     failed: Number(parsed.failed) || 0,
+    total_results: Number(parsed.total_results) || 0,
     errors: Array.isArray(parsed.errors) ? parsed.errors.map((e) => String(e)) : [],
   }
 }
@@ -449,7 +442,14 @@ async function saveRunProgress(db: Db, run: RunRow, patch: Record<string, unknow
 
 async function searchStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOutcome> {
   ctx.useAccount(run.pages_done)
-  const page = run.pages_done + 1
+  // 增量抓取: 已入库最大页 + 1 开始, 库中总页数不超过任务 max_pages (无 schema 变更外的持久状态)
+  const maxPage = await db
+    .get<{ mp: number }>('SELECT MAX(page_no) AS mp FROM monitor_results WHERE task_id = ?', [ctx.task.id])
+    .catch((e: any) => {
+      console.error(`[monitor] 任务 ${ctx.task.id} 已入库页数查询失败: ${e?.stack || e}`)
+      return null
+    })
+  const page = Math.max(Number(maxPage?.mp || 0), run.pages_done) + 1
   if (page > ctx.task.max_pages) {
     await saveRunProgress(db, run, { search_done: 1 })
     return { finished: false, waitMs: 0 }
@@ -479,15 +479,48 @@ async function searchStep(db: Db, ctx: RunContext, run: RunRow): Promise<Advance
           [ctx.task.id, run.id, it.item_id, it.title || '', price, nowIso().slice(0, 10), nowIso()],
         )
       }
+      // 搜索命中直接入库 (UNIQUE(task_id,item_id) 去重): 冲突仅刷新在售信息, 不触碰
+      // 人工标识 (review_status/status) 与 AI 分析结果 (analysis_status/analysis 等)
       await db.run(
-        `INSERT INTO monitor_run_items (run_id, task_id, item_id, stage, basic, updated_at)
-         VALUES (?, ?, ?, 0, ?, ?)
-         ON CONFLICT(run_id, item_id) DO NOTHING`,
-        [run.id, ctx.task.id, it.item_id, JSON.stringify(it), nowIso()],
+        `INSERT INTO monitor_results
+           (task_id, item_id, run_id, title, price, price_display, original_price, want_count, area, seller_nick,
+            seller_id, pic_url, link, publish_time, tags, page_no, analysis_status, review_status, status, first_seen_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 'active', ?, ?)
+         ON CONFLICT(task_id, item_id) DO UPDATE SET
+           last_seen_at = excluded.last_seen_at, run_id = excluded.run_id, want_count = excluded.want_count,
+           price = excluded.price, price_display = excluded.price_display, original_price = excluded.original_price`,
+        [
+          ctx.task.id,
+          it.item_id,
+          run.id,
+          String(it.title || ''),
+          price,
+          String(it.price || ''),
+          String(it.original_price || ''),
+          Number(String(it.want_count || '0').replace(/[^\d]/g, '')) || 0,
+          String(it.area || ''),
+          String(it.seller_nick || ''),
+          String(it.seller_id || ''),
+          String(it.pic_url || ''),
+          itemWebLink(it.item_id),
+          String(it.publish_time || ''),
+          JSON.stringify(Array.isArray(it.tags) ? it.tags : []),
+          page,
+          nowIso(),
+          nowIso(),
+        ],
       )
     }
   })
   ctx.stats.found += pg.items.length
+  ctx.stats.new_items += seen.size
+  const total = await db
+    .get<{ c: number }>('SELECT COUNT(*) AS c FROM monitor_results WHERE task_id = ?', [ctx.task.id])
+    .catch((e: any) => {
+      console.error(`[monitor] 任务 ${ctx.task.id} 结果总数查询失败: ${e?.stack || e}`)
+      return null
+    })
+  ctx.stats.total_results = Number(total?.c || 0)
   const exhausted = !pg.nextPage || pg.items.length === 0
   await saveRunProgress(db, run, { pages_done: page, search_done: exhausted ? 1 : 0, stats: JSON.stringify(ctx.stats) }, PAGE_DELAY_MS)
   return { finished: false, waitMs: 0 }
@@ -562,10 +595,44 @@ function buildAiRecord(task: MonitorTaskRow, basic: Json, detail: Json, seller: 
   }
 }
 
-async function analyzeStep(db: Db, ctx: RunContext, run: RunRow, item: RunItemRow): Promise<void> {
-  const basic = parseJson<Json>(item.basic, {})
-  const detail = parseJson<Json>(item.detail, {})
-  const seller = parseJson<Json>(item.seller, {})
+/** AI 分析队列行 (monitor_results 中 analysis_status='pending' 且未人工标识的商品)。 */
+interface ResultQueueRow {
+  id: number
+  item_id: string
+  title: string
+  price_display: string
+  original_price: string
+  want_count: number
+  area: string
+  seller_nick: string
+  pic_url: string
+  publish_time: string
+  tags: string
+}
+
+async function analyzeStep(db: Db, ctx: RunContext, run: RunRow, item: ResultQueueRow): Promise<{ ok: boolean; error: string }> {
+  const basic: Json = {
+    item_id: item.item_id,
+    title: item.title,
+    price: item.price_display,
+    original_price: item.original_price,
+    want_count: item.want_count,
+    area: item.area,
+    seller_nick: item.seller_nick,
+    pic_url: item.pic_url,
+    publish_time: item.publish_time,
+    tags: parseJson<string[]>(item.tags, []),
+  }
+  const d = await fetchWithAccountRetry(ctx, `商品 ${item.item_id} 详情`, () => fetchMonitorDetail(db, ctx.cookieStr, item.item_id))
+  await ctx.rotateCookie(d.cookieStr)
+  // 详情失败即失败: 无详情数据 AI/关键词判定无意义, 由调用方记录失败并继续队列
+  if (!d.ok) return { ok: false, error: d.error }
+  const detail: Json = d.detail
+  let seller: Json = {}
+  const s = await fetchWithAccountRetry(ctx, `商品 ${item.item_id} 卖家主页`, () => fetchSellerProfile(db, ctx.cookieStr, String(detail.seller_id || '')))
+  await ctx.rotateCookie(s.cookieStr)
+  // 卖家主页为增强信息: 单项失败不阻塞分析, 与原链路一致
+  if (s.ok) seller = s.seller
   const priceRef = await buildPriceReference(db, ctx.task.id, run.id, item.item_id, parsePriceValue(basic.price))
   let analysis: Json
   if (ctx.task.decision_mode === 'keyword') {
@@ -592,29 +659,25 @@ async function analyzeStep(db: Db, ctx: RunContext, run: RunRow, item: RunItemRo
   const price = parsePriceValue(basic.price)
   const tags = Array.isArray(analysis.risk_tags) ? analysis.risk_tags.map((t: unknown) => String(t)) : []
   const matched = Array.isArray(analysis.matched_keywords) ? analysis.matched_keywords.map((t: unknown) => String(t)) : []
+  // 只更新 AI 判定字段与分析状态; review_status/status (人工标识) 与 page_no 不在此列, 永不覆盖
   await db.run(
-    `INSERT INTO monitor_results
-       (task_id, item_id, run_id, title, price, price_display, original_price, want_count, area, seller_nick, seller_id,
-        pic_url, link, publish_time, tags, detail, seller, price_ref, is_recommended, analysis_source, score, reason,
-        risk_tags, analysis, notified, status, first_seen_at, last_seen_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
-     ON CONFLICT(task_id, item_id) DO UPDATE SET
-       last_seen_at = excluded.last_seen_at, run_id = excluded.run_id, want_count = excluded.want_count,
-       price = excluded.price, price_display = excluded.price_display`,
+    `UPDATE monitor_results SET
+       run_id = ?, title = ?, price = ?, price_display = ?, original_price = ?, want_count = ?, area = ?,
+       seller_nick = ?, seller_id = ?, pic_url = ?, publish_time = ?, tags = ?, detail = ?, seller = ?,
+       price_ref = ?, is_recommended = ?, analysis_source = ?, score = ?, reason = ?, risk_tags = ?,
+       analysis = ?, analysis_status = 'analyzed', last_seen_at = ?
+     WHERE id = ? AND task_id = ?`,
     [
-      ctx.task.id,
-      item.item_id,
       run.id,
       String(basic.title || detail.title || ''),
       price,
       String(basic.price || ''),
       String(basic.original_price || ''),
-      Number(String(basic.want_count || '0').replace(/[^\d]/g, '')) || 0,
+      Number(basic.want_count) || 0,
       String(basic.area || ''),
       String(seller.nick || basic.seller_nick || ''),
       String(detail.seller_id || basic.seller_id || ''),
       String(basic.pic_url || ''),
-      itemWebLink(item.item_id),
       String(basic.publish_time || ''),
       JSON.stringify(Array.isArray(basic.tags) ? basic.tags : []),
       JSON.stringify({ ...basic, ...detail }),
@@ -626,13 +689,13 @@ async function analyzeStep(db: Db, ctx: RunContext, run: RunRow, item: RunItemRo
       String(analysis.reason || ''),
       JSON.stringify(tags),
       JSON.stringify({ ...analysis, matched_keywords: matched }),
-      recommended ? 1 : 0,
       nowIso(),
-      nowIso(),
+      item.id,
+      ctx.task.id,
     ],
   )
   ctx.stats.analyzed += 1
-  if (recommended) {
+  if (recommended && !ctx.manual) {
     ctx.stats.recommended += 1
     const rate = seller.seller_rate ? ` (卖家好评率 ${seller.seller_rate})` : ''
     await sendMonitorNotification(
@@ -651,67 +714,39 @@ async function analyzeStep(db: Db, ctx: RunContext, run: RunRow, item: RunItemRo
       `/monitor/results?task_id=${ctx.task.id}`,
     )
   }
+  return { ok: true, error: '' }
 }
 
+/** 分析队列步: 取「未分析且未人工标识」的商品逐件处理 (走 idx_monitor_results_queue 索引, 每次 1 行)。 */
 async function itemStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOutcome> {
   const item = await db
-    .get<RunItemRow>('SELECT id, item_id, stage, basic, detail, seller FROM monitor_run_items WHERE run_id = ? AND stage < 3 ORDER BY id LIMIT 1', [run.id])
+    .get<ResultQueueRow>(
+      `SELECT id, item_id, title, price_display, original_price, want_count, area, seller_nick, pic_url, publish_time, tags
+       FROM monitor_results
+       WHERE task_id = ? AND analysis_status = 'pending' AND review_status = '' AND status != 'hidden'
+       ORDER BY id LIMIT 1`,
+      [ctx.task.id],
+    )
   if (!item) {
     await finishRun(db, ctx, run)
     return { finished: true, waitMs: 0 }
   }
-  ctx.useAccount(run.pages_done + item.id + item.stage)
+  ctx.useAccount(run.id + item.id)
   if (!ctx.currentAccount) {
     await failRun(db, ctx, run, `闲鱼风控拦截: 全部 ${ctx.poolSize} 个启用账号均不可用, 终止本轮运行`)
     return { finished: true, waitMs: 0 }
   }
-  const markDone = async (error: string, delayMs?: [number, number]) => {
-    if (error) {
-      ctx.stats.failed += 1
-      pushError(ctx.stats, `商品 ${item.item_id}: ${error}`)
-      await logSystem(db, 'WARN', `市场监控「${ctx.task.name}」商品 ${item.item_id}: ${error}`)
-    }
-    await saveRunProgress(db, run, { stats: JSON.stringify(ctx.stats) }, delayMs)
-    await db.run('UPDATE monitor_run_items SET stage = 3, error = ?, updated_at = ? WHERE id = ?', [error, nowIso(), item.id])
-  }
-  const failOrStop = async (error: string): Promise<AdvanceOutcome> => {
-    if (isRiskControlError(error) && ctx.riskBlockedAccounts.size >= ctx.poolSize) {
-      await failRun(db, ctx, run, `闲鱼风控拦截 (商品 ${item.item_id}): 全部 ${ctx.poolSize} 个启用账号均失败 — ${error}`)
+  const outcome = await analyzeStep(db, ctx, run, item)
+  if (!outcome.ok) {
+    if (isRiskControlError(outcome.error) && ctx.riskBlockedAccounts.size >= ctx.poolSize) {
+      await failRun(db, ctx, run, `闲鱼风控拦截 (商品 ${item.item_id}): 全部 ${ctx.poolSize} 个启用账号均失败 — ${outcome.error}`)
       return { finished: true, waitMs: 0 }
     }
-    await markDone(error, ITEM_DELAY_MS)
-    return { finished: false, waitMs: 0 }
+    ctx.stats.failed += 1
+    pushError(ctx.stats, `商品 ${item.item_id}: ${outcome.error}`)
+    await logSystem(db, 'WARN', `市场监控「${ctx.task.name}」商品 ${item.item_id}: ${outcome.error}`)
   }
-
-  if (item.stage === 0) {
-    const existing = await db
-      .get<{ item_id: string }>('SELECT item_id FROM monitor_results WHERE task_id = ? AND item_id = ?', [ctx.task.id, item.item_id])
-    if (existing) {
-      await db.run('UPDATE monitor_results SET last_seen_at = ? WHERE task_id = ? AND item_id = ?', [nowIso(), ctx.task.id, item.item_id])
-      await db.run('UPDATE monitor_run_items SET stage = 3, updated_at = ? WHERE id = ?', [nowIso(), item.id])
-      return { finished: false, waitMs: 0 }
-    }
-    const d = await fetchWithAccountRetry(ctx, `商品 ${item.item_id} 详情`, () => fetchMonitorDetail(db, ctx.cookieStr, item.item_id))
-    await ctx.rotateCookie(d.cookieStr)
-    if (!d.ok) return failOrStop(d.error)
-    ctx.stats.new_items += 1
-    await db.run('UPDATE monitor_run_items SET detail = ?, stage = 1, updated_at = ? WHERE id = ?', [JSON.stringify(d.detail), nowIso(), item.id])
-    await saveRunProgress(db, run, { stats: JSON.stringify(ctx.stats) }, ITEM_DELAY_MS)
-    return { finished: false, waitMs: 0 }
-  }
-
-  if (item.stage === 1) {
-    const detail = parseJson<Json>(item.detail, {})
-    const s = await fetchWithAccountRetry(ctx, `商品 ${item.item_id} 卖家主页`, () => fetchSellerProfile(db, ctx.cookieStr, String(detail.seller_id || '')))
-    await ctx.rotateCookie(s.cookieStr)
-    if (!s.ok) return failOrStop(s.error)
-    await db.run('UPDATE monitor_run_items SET seller = ?, stage = 2, updated_at = ? WHERE id = ?', [JSON.stringify(s.seller), nowIso(), item.id])
-    await saveRunProgress(db, run, { stats: JSON.stringify(ctx.stats) }, ITEM_DELAY_MS)
-    return { finished: false, waitMs: 0 }
-  }
-
-  await analyzeStep(db, ctx, run, item)
-  await markDone('')
+  await saveRunProgress(db, run, { stats: JSON.stringify(ctx.stats) }, ITEM_DELAY_MS)
   return { finished: false, waitMs: 0 }
 }
 
@@ -788,6 +823,8 @@ interface RunContext {
   nextAccount: () => boolean
   transport: () => MtopTransport | undefined
   rotateCookie: (next: string) => Promise<void>
+  /** 人工单件分析: 不发推荐通知、不写运行统计 */
+  manual: boolean
 }
 
 async function fetchWithAccountRetry<T extends { ok: boolean; error: string; cookieStr: string }>(
@@ -850,6 +887,7 @@ async function advanceRun(db: Db, run: RunRow, deadline: number): Promise<Advanc
       ctx.cookieStr = cur.value
       ctx.triedAccounts.add(cur.id)
     },
+    manual: false,
     nextAccount: () => {
       const skip = new Set([...ctx.riskBlockedAccounts, ...ctx.triedAccounts])
       const idx = pickAvailable(accountIndex + 1, skip)
@@ -973,9 +1011,102 @@ export async function monitorTick(budgetMs: number): Promise<MonitorTickResult> 
   return result
 }
 
-/** 手动运行: 入队一次运行并清除失败暂停 (Node 模式下立即在后台推进一轮)。 */
-export async function queueManualRun(taskId: number): Promise<{ queued: boolean; message: string }> {
+/**
+ * 人工单件 AI 分析 (监控结果页手动触发): 详情 → 卖家主页 → AI/关键词判定 → 更新结果行。
+ * 与自动队列同一套 analyzeStep 逻辑, manual=true 不发推荐通知; 不改变人工标识。
+ */
+export async function runManualAnalysis(
+  taskId: number,
+  resultId: number,
+): Promise<{ ok: boolean; error: string; analysis?: Json }> {
   const db = await getDb()
+  const row = await db
+    .get<ResultQueueRow & { task_id: number; review_status: string }>(
+      'SELECT id, task_id, item_id, title, price_display, original_price, want_count, area, seller_nick, pic_url, publish_time, tags, review_status FROM monitor_results WHERE id = ? AND task_id = ?',
+      [resultId, taskId],
+    )
+    .catch((e: any) => {
+      console.error(`[monitor] 手动分析读取结果 #${resultId} 失败: ${e?.stack || e}`)
+      return null
+    })
+  if (!row) return { ok: false, error: '监控结果不存在' }
+  if (row.review_status) {
+    return { ok: false, error: `商品已被人工标识为「${row.review_status === 'rejected' ? '不推荐' : '推荐'}」, 请先取消标识后再分析` }
+  }
+  const task = await db.get<MonitorTaskRow>('SELECT * FROM monitor_tasks WHERE id = ?', [row.task_id])
+  if (!task) return { ok: false, error: '监控任务不存在' }
+  const settings = await loadMonitorSettings(db)
+  const pool = await resolveAccountPool(db, task.cookie_id)
+  if (!pool.length) return { ok: false, error: '无可用账号 Cookie — 请先在「账号管理」添加并启用闲鱼账号' }
+  let accountIndex = 0
+  const pickAvailable = (start: number, skip: Set<string>): number => {
+    for (let step = 0; step < pool.length; step++) {
+      const idx = (start + step) % pool.length
+      if (!skip.has(pool[idx].id)) return idx
+    }
+    return -1
+  }
+  const ctx: RunContext = {
+    task,
+    settings,
+    filter: buildTaskFilter(task),
+    systemPrompt: buildSystemPrompt(settings.basePrompt, task.criteria || ''),
+    stats: parseStats('{}'),
+    cookieStr: '',
+    currentAccount: null,
+    poolSize: pool.length,
+    triedAccounts: new Set<string>(),
+    riskBlockedAccounts: new Set<string>(),
+    useAccount: (stepSeq: number) => {
+      const idx = pickAvailable(stepSeq % pool.length, ctx.riskBlockedAccounts)
+      ctx.triedAccounts.clear()
+      if (idx < 0) {
+        ctx.currentAccount = null
+        ctx.cookieStr = ''
+        return
+      }
+      accountIndex = idx
+      const cur = pool[idx]
+      ctx.currentAccount = cur
+      ctx.cookieStr = cur.value
+      ctx.triedAccounts.add(cur.id)
+    },
+    nextAccount: () => {
+      const skip = new Set([...ctx.riskBlockedAccounts, ...ctx.triedAccounts])
+      const idx = pickAvailable(accountIndex + 1, skip)
+      if (idx < 0) return false
+      accountIndex = idx
+      const cur = pool[idx]
+      ctx.currentAccount = cur
+      ctx.cookieStr = cur.value
+      ctx.triedAccounts.add(cur.id)
+      return true
+    },
+    transport: () => undefined,
+    rotateCookie: async (next: string) => {
+      const cur = ctx.currentAccount
+      if (!cur || !next || next === cur.value) return
+      const updated = await persistCookieRotation(db, cur.id, cur.value, next)
+      cur.value = updated
+      ctx.cookieStr = updated
+    },
+    manual: true,
+  }
+  ctx.useAccount(resultId)
+  const run = { id: 0, task_id: task.id, trigger_type: 'manual', status: 'running', pages_done: 0, search_done: 1, not_before: null, stats: '{}' } as RunRow
+  const outcome = await analyzeStep(db, ctx, run, row)
+  if (!outcome.ok) return outcome
+  const updated = await db
+    .get<{ analysis: string }>('SELECT analysis FROM monitor_results WHERE id = ?', [resultId])
+    .catch((e: any) => {
+      console.error(`[monitor] 手动分析读取分析结果 #${resultId} 失败: ${e?.stack || e}`)
+      return null
+    })
+  return { ok: true, error: '', analysis: parseJson<Json>(updated?.analysis || '{}', {}) }
+}
+
+/** 手动运行: 入队一次运行并清除失败暂停 (Node 模式下立即在后台推进一轮)。 */
+export async function queueManualRun(taskId: number): Promise<{ queued: boolean; message: string }> {  const db = await getDb()
   const task = await db.get<MonitorTaskRow>('SELECT * FROM monitor_tasks WHERE id = ?', [taskId])
   if (!task) throw new Error('监控任务不存在')
   const next = task.cron ? nextCronTime(task.cron, new Date()) : null

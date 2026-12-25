@@ -790,11 +790,16 @@ const SCHEMA: string[] = [
     analysis TEXT DEFAULT '{}',
     notified INTEGER DEFAULT 0,
     status VARCHAR(16) NOT NULL DEFAULT 'active',
+    page_no INTEGER DEFAULT 0,
+    review_status VARCHAR(16) DEFAULT '',
+    analysis_status VARCHAR(16) DEFAULT 'pending',
     first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(task_id, item_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_monitor_results_task ON monitor_results(task_id, is_recommended, last_seen_at)`,
+  // AI 分析队列: 取「未分析且未人工标识」的商品, 避免扫描全表
+  `CREATE INDEX IF NOT EXISTS idx_monitor_results_queue ON monitor_results(task_id, analysis_status, id)`,
   // 价格快照 (任务 × 运行 × 商品 唯一): 每次搜索到的全部商品价格, 用于市场均价/历史走势/性价比参考
   `CREATE TABLE IF NOT EXISTS monitor_price_snapshots (
     id __AUTO__,

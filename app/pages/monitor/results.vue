@@ -33,10 +33,10 @@
           <option value="keyword">关键词判定</option>
         </select>
         <select v-model="filters.status" class="input !w-auto" @change="reload">
+          <option value="all">全部状态</option>
           <option value="active">正常</option>
           <option value="hidden">已隐藏</option>
           <option value="expired">已下架</option>
-          <option value="all">全部状态</option>
         </select>
         <input v-model="filters.q" class="input !w-auto min-w-[180px]" placeholder="标题 / 卖家" @keyup.enter="reload" />
         <p class="text-xs text-slate-400">共 {{ total }} 条</p>
@@ -68,12 +68,16 @@
         </div>
 
         <div class="flex items-center gap-1.5 flex-wrap">
+          <span v-if="r.review_status === 'recommended'" class="badge bg-emerald-600 text-white">人工推荐</span>
+          <span v-else-if="r.review_status === 'rejected'" class="badge bg-amber-500 text-white">人工不推荐</span>
+          <span v-else-if="r.analysis_status === 'pending'" class="badge border border-dashed border-slate-300 text-slate-400 dark:border-slate-600">未分析</span>
           <span class="badge" :class="r.is_recommended ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'">
             {{ r.is_recommended ? '推荐' : '不推荐' }}
           </span>
-          <span class="badge bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{ r.analysis_source === 'keyword' ? '关键词' : 'AI' }}<template v-if="r.analysis_source === 'ai' && r.score"> · {{ r.score }} 分</template></span>
+          <span v-if="r.analysis_source" class="badge bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{ r.analysis_source === 'keyword' ? '关键词' : 'AI' }}<template v-if="r.analysis_source === 'ai' && r.score"> · {{ r.score }} 分</template></span>
           <span v-for="tag in r.tags" :key="tag" class="badge bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400">{{ tag }}</span>
-          <span v-if="r.status !== 'active'" class="badge bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300">{{ r.status === 'hidden' ? '已隐藏' : '已下架' }}</span>
+          <span v-if="r.status === 'hidden'" class="badge bg-rose-600 text-white">已隐藏</span>
+          <span v-else-if="r.status !== 'active'" class="badge bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300">已下架</span>
         </div>
 
         <p class="text-sm text-slate-700 dark:text-slate-300 line-clamp-3" :title="r.reason">{{ r.reason || '—' }}</p>
@@ -82,6 +86,33 @@
         <div class="mt-auto pt-2 border-t border-slate-100 dark:border-slate-700 flex items-center justify-between gap-2 text-xs text-slate-500">
           <span>发现于 {{ formatTime(r.first_seen_at) }} · 最近 {{ formatTime(r.last_seen_at) }}</span>
           <div class="flex items-center gap-1">
+            <button
+              class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              :class="analyzing === r.id ? 'text-brand-600 animate-pulse' : 'text-slate-500 hover:text-brand-600'"
+              :title="r.analysis_status === 'pending' ? '立即 AI 分析' : '重新 AI 分析'"
+              :disabled="analyzing === r.id"
+              @click="analyzeOne(r)"
+            >
+              <Icon name="sparkles" />
+            </button>
+            <button
+              class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              :class="r.review_status === 'recommended' ? 'text-emerald-600' : 'text-slate-500 hover:text-emerald-600'"
+              :title="r.review_status === 'recommended' ? '取消人工推荐' : '人工标识为推荐'"
+              :disabled="reviewing === r.id"
+              @click="reviewOne(r, 'recommended')"
+            >
+              <Icon name="check" />
+            </button>
+            <button
+              class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              :class="r.review_status === 'rejected' ? 'text-amber-500' : 'text-slate-500 hover:text-amber-500'"
+              :title="r.review_status === 'rejected' ? '取消人工不推荐' : '人工标识为不推荐'"
+              :disabled="reviewing === r.id"
+              @click="reviewOne(r, 'rejected')"
+            >
+              <Icon name="x" />
+            </button>
             <button class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 hover:text-brand-600" :title="expanded === r.id ? '收起' : '查看详情'" @click="expanded = expanded === r.id ? 0 : r.id">
               <Icon :name="expanded === r.id ? 'chevronUp' : 'chevronDown'" />
             </button>
@@ -134,7 +165,7 @@
 
 <script setup lang="ts">
 definePageMeta({ title: '监控结果' })
-import { deleteMonitorResult, getMonitorResults, getMonitorTasks, updateMonitorResultStatus, type MonitorResult, type MonitorTask } from '~/api/monitor'
+import { analyzeMonitorResult, deleteMonitorResult, getMonitorResults, getMonitorTasks, reviewMonitorResult, updateMonitorResultStatus, type MonitorResult, type MonitorTask } from '~/api/monitor'
 import { useToast } from '~/composables/useToast'
 
 const toast = useToast()
@@ -147,7 +178,39 @@ const page = ref(1)
 const loading = ref(true)
 const exporting = ref(false)
 const expanded = ref(0)
-const filters = reactive({ task_id: '', recommended: '', source: '', status: 'active', q: '' })
+const filters = reactive({ task_id: '', recommended: '', source: '', status: 'all', q: '' })
+const analyzing = ref(0)
+const reviewing = ref(0)
+
+async function analyzeOne(r: MonitorResult) {
+  analyzing.value = r.id
+  try {
+    await analyzeMonitorResult(r.id)
+    toast.success('分析完成')
+    const res = await getMonitorResults({ ...filters, page: page.value, limit })
+    const fresh = res.items.find((x) => x.id === r.id)
+    if (fresh) Object.assign(r, fresh)
+    else await load()
+  } catch (e: any) {
+    toast.error(e?.message || '分析失败')
+  } finally {
+    analyzing.value = 0
+  }
+}
+
+async function reviewOne(r: MonitorResult, action: 'recommended' | 'rejected') {
+  reviewing.value = r.id
+  try {
+    const next = r.review_status === action ? 'reset' : action
+    await reviewMonitorResult(r.id, next as 'recommended' | 'rejected' | 'reset')
+    r.review_status = next === 'reset' ? '' : (action as 'recommended' | 'rejected')
+    toast.success(next === 'reset' ? '已取消人工标识' : next === 'recommended' ? '已人工标识为推荐 (跳过 AI 队列)' : '已人工标识为不推荐 (跳过 AI 队列)')
+  } catch (e: any) {
+    toast.error(e?.message || '操作失败')
+  } finally {
+    reviewing.value = 0
+  }
+}
 
 async function load() {
   loading.value = true
@@ -260,8 +323,8 @@ async function exportCsv() {
       r.seller_nick,
       r.publish_time,
       r.tags.join('|'),
-      r.is_recommended ? '是' : '否',
-      r.analysis_source,
+      r.review_status === 'recommended' ? '人工推荐' : r.review_status === 'rejected' ? '人工不推荐' : r.is_recommended ? '是' : '否',
+      r.analysis_status === 'pending' ? '未分析' : r.analysis_source,
       r.score,
       r.reason,
       r.risk_tags.join('|'),
@@ -274,7 +337,7 @@ async function exportCsv() {
       method: 'POST',
       body: {
         filename: `monitor-results-${new Date().toISOString().slice(0, 10)}.csv`,
-        headers: ['任务ID', '商品ID', '标题', '价格', '原价', '想要人数', '地区', '卖家', '发布时间', '标签', '推荐', '判定来源', '评分', '判定理由', '风险标签', '命中关键词', '状态', '发现时间', '链接'],
+        headers: ['任务ID', '商品ID', '标题', '价格', '原价', '想要人数', '地区', '卖家', '发布时间', '标签', '结论', '分析状态/来源', '评分', '判定理由', '风险标签', '命中关键词', '状态', '发现时间', '链接'],
         rows,
       },
       responseType: 'blob',
