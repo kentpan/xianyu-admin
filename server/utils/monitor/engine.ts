@@ -226,20 +226,22 @@ function buildTaskFilter(task: MonitorTaskRow): IdleSearchFilter {
   return filter
 }
 
-async function resolveAccount(db: Db, cookieId: string): Promise<{ id: string; value: string } | null> {
+async function resolveAccountPool(db: Db, cookieId: string): Promise<{ id: string; value: string }[]> {
   if (cookieId) {
-    const row = await db
-      .get<{ id: string; value: string }>("SELECT id, value FROM cookies WHERE id = ? AND value IS NOT NULL AND value != ''", [cookieId])
-    return row ?? null
-  }
-  const row = await db
-    .get<{ id: string; value: string }>(
+    const row = await db.get<{ id: string; value: string }>(
       `SELECT c.id, c.value FROM cookies c
        LEFT JOIN cookie_status cs ON cs.cookie_id = c.id
-       WHERE c.value IS NOT NULL AND c.value != '' AND COALESCE(cs.enabled, 1) = 1
-       ORDER BY c.created_at DESC LIMIT 1`,
+       WHERE c.id = ? AND COALESCE(cs.enabled, 1) = 1 AND c.value IS NOT NULL AND c.value != ''`,
+      [cookieId],
     )
-  return row ?? null
+    return row ? [row] : []
+  }
+  return db.all<{ id: string; value: string }>(
+    `SELECT c.id, c.value FROM cookies c
+     LEFT JOIN cookie_status cs ON cs.cookie_id = c.id
+     WHERE COALESCE(cs.enabled, 1) = 1 AND c.value IS NOT NULL AND c.value != ''
+     ORDER BY c.id ASC`,
+  )
 }
 
 async function resolveAiConfig(db: Db, aiConfigId: number): Promise<{ cfg: { id: number; name: string; model_name: string; api_key: string; base_url: string } | null; error: string }> {
@@ -395,6 +397,7 @@ async function saveRunProgress(db: Db, run: RunRow, patch: Record<string, unknow
 }
 
 async function searchStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOutcome> {
+  ctx.useAccount(run.pages_done)
   const page = run.pages_done + 1
   if (page > ctx.task.max_pages) {
     await saveRunProgress(db, run, { search_done: 1 })
@@ -606,6 +609,7 @@ async function itemStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOu
     await finishRun(db, ctx, run)
     return { finished: true, waitMs: 0 }
   }
+  ctx.useAccount(run.pages_done + item.id + item.stage)
   const markDone = async (error: string, delayMs?: [number, number]) => {
     if (error) {
       ctx.stats.failed += 1
@@ -715,6 +719,8 @@ interface RunContext {
   systemPrompt: string
   stats: RunStats
   cookieStr: string
+  currentAccount: { id: string; value: string } | null
+  useAccount: (stepSeq: number) => void
   transport: () => MtopTransport | undefined
   rotateCookie: (next: string) => Promise<void>
 }
@@ -727,25 +733,35 @@ async function advanceRun(db: Db, run: RunRow, deadline: number): Promise<Advanc
   }
   const settings = await loadMonitorSettings(db)
   const stats = parseStats(run.stats)
-  const acct = await resolveAccount(db, task.cookie_id)
+  const pool = await resolveAccountPool(db, task.cookie_id)
   const ctx: RunContext = {
     task,
     settings,
     filter: buildTaskFilter(task),
     systemPrompt: buildSystemPrompt(settings.basePrompt, task.criteria || ''),
     stats,
-    cookieStr: String(acct?.value || ''),
+    cookieStr: '',
+    currentAccount: null,
+    useAccount: (stepSeq: number) => {
+      const cur = pool[(run.id + stepSeq) % pool.length]
+      ctx.currentAccount = cur
+      ctx.cookieStr = cur.value
+    },
     transport: () => undefined,
     rotateCookie: async () => {},
   }
-  if (!acct) {
+  if (!pool.length) {
     await failRun(db, ctx, run, '无可用账号 Cookie — 搜索需要登录态, 请先在「账号管理」添加并启用闲鱼账号')
     return { finished: true, waitMs: 0 }
   }
+  ctx.useAccount(0)
   if (await isRemoteProxyServing(db)) ctx.transport = () => taskChannelTransport(db, 15_000)
   ctx.rotateCookie = async (next: string) => {
-    if (!next || next === ctx.cookieStr) return
-    ctx.cookieStr = await persistCookieRotation(db, acct.id, acct.value, next)
+    const cur = ctx.currentAccount
+    if (!cur || !next || next === cur.value) return
+    const updated = await persistCookieRotation(db, cur.id, cur.value, next)
+    cur.value = updated
+    ctx.cookieStr = updated
   }
   if (run.not_before && Date.parse(run.not_before) > Date.now()) {
     return { finished: false, waitMs: Date.parse(run.not_before) - Date.now() }

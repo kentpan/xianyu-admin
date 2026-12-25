@@ -628,10 +628,10 @@
           <div>
             <label class="block font-medium text-slate-700 dark:text-slate-300 mb-1.5">抓取账号</label>
             <select v-model="form.cookie_id" class="input w-full">
-              <option value="">自动选择 (第一个可用账号)</option>
-              <option v-for="a in options.accounts" :key="a.id" :value="a.id">{{ a.label }}{{ a.enabled ? '' : ' (已停用)' }}</option>
+              <option value="">自动轮转</option>
+              <option v-for="a in options.accounts" :key="a.id" :value="a.id">{{ a.label }}</option>
             </select>
-            <p class="text-slate-400 mt-1">搜索全平台商品需要登录态，使用该账号的 Cookie 发起搜索/详情请求。</p>
+            <p class="text-slate-400 mt-1">搜索全平台商品需要登录态，自动轮转时在启用账号池中按请求切换 Cookie；也可指定单个启用账号。</p>
           </div>
           <div>
             <label class="block font-medium text-slate-700 dark:text-slate-300 mb-1.5">定时运行 (Cron, 留空仅手动)</label>
@@ -925,7 +925,7 @@ function openEdit(t: MonitorTask) {
     min_price: t.min_price || '',
     max_price: t.max_price || '',
     region: t.region || '',
-    cookie_id: t.cookie_id || '',
+    cookie_id: options.accounts.length && t.cookie_id && !options.accounts.some((a) => a.id === t.cookie_id) ? '' : (t.cookie_id || ''),
     ai_config_id: Number(t.ai_config_id) || 0,
     notify_channel_ids: [...(t.notify_channel_ids || [])],
     cron: t.cron || '',
