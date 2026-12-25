@@ -48,6 +48,13 @@
 
 ## 发版记录
 
+- **v3.0.4**（D1 读取行数优化）：
+  - 变更摘要：`monitor_runs` 新增索引 `idx_monitor_runs_status(status, id)`。监控 tick 热路径（代理每 10~60s 触发的 `WHERE status='queued'/'running' ORDER BY id` 与 `expireStaleRuns` 的 `status='running'` 条件更新）此前因 status 无索引全表扫描，是当日 D1 读取行数的主要来源；加索引后走索引范围扫描。
+  - 迁移文件：`prisma/sql-upgrade-v3.0.4.sql`（仅幂等 `CREATE INDEX IF NOT EXISTS`，无数据迁移）。
+  - 数据迁移说明：无业务数据迁移。
+  - 配套代码优化（无 schema 变更）：监控 tick 以 1/180 概率低频清理 7 天前完成运行的 `monitor_runs`/`monitor_run_items` 与 1 小时前终态 `engine_tasks`；`browserFetchTask` 等待轮询间隔 400ms→1s；`/api/engine/tasks` 领取端点移除每 3s 重复的过期扫描 UPDATE（领取查询已带时间过滤，过期标记由后台任务分发入口的 `sweepStaleTasks` 统一完成）。
+  - 验证结果：本地 SQLite 应用迁移后 `EXPLAIN QUERY PLAN` 确认 tick 各 status 查询走 `idx_monitor_runs_status`；`PRAGMA integrity_check` ok；清理函数在内存库验证仅删除 7 天前终态运行/明细与 1 小时前终态任务行。
+
 - **v3.0.3**（AI 配置流式响应默认开启）：
   - 变更摘要：经确认 Cloudflare Pages（workerd）支持标准 Web ReadableStream / SSE 出站读取，且网络等待不计入免费套餐 10ms CPU 限额，`ai_configs.stream` 默认值改为 `1`（默认开启流式，用于市场监控「AI 生成分析标准」避免慢速推理模型触发网关 520）；用户仍可在 AI 配置弹窗手动关闭。自动回复链路不受影响。
   - 迁移文件：`prisma/sql-upgrade-v3.0.3.sql`（含合并自 v3.0.2 的 `ALTER TABLE ai_configs ADD COLUMN stream INTEGER DEFAULT 0;`，以及幂等 `UPDATE ai_configs SET stream = 1 WHERE stream = 0;`）；`d1-schema.sql` / `schema.ts` 默认值为 1。

@@ -2543,6 +2543,20 @@ const BROWSER_ALLOWED_APIS = new Set([
 ])
 let browserInstallState = { running: false, started_at: 0, finished_at: 0, ok: false, message: '' }
 let browserFetchRunning = false
+let browserFetchQueue = Promise.resolve()
+let browserFetchQueueLength = 0
+
+/**
+ * 浏览器任务串行队列: 监控多运行并行下发时任务在此排队依次执行 (后台等待预算 90s,
+ * sweep 过期 120s), 不再 fail-fast — 排队过深 (>8) 才拒绝, 保护 2c2G 内存。
+ */
+function withBrowserLock(run) {
+  if (browserFetchQueueLength >= 8) return Promise.resolve({ ok: false, data: { error: '浏览器抓取任务排队已满 (>8), 请降低监控任务并发', responses: [], set_cookie: [] } })
+  browserFetchQueueLength++
+  const exec = browserFetchQueue.then(() => run())
+  browserFetchQueue = exec.then(() => {}, () => {})
+  return exec.finally(() => { browserFetchQueueLength-- })
+}
 
 function getBrowserResources() {
   let availableMb = Math.round(os.freemem() / 1024 / 1024)
@@ -2695,6 +2709,17 @@ function runBrowserCommand(cmd, args, label) {
   })
 }
 
+function verifyChromiumLibraries(chromePath) {
+  if (process.platform !== 'linux') return []
+  let out
+  try {
+    out = execFileSync('ldd', [chromePath], { timeout: 15_000, encoding: 'utf8' })
+  } catch (e) {
+    throw new Error(`ldd 依赖检查执行失败: ${e?.message || e}`)
+  }
+  return [...new Set(out.split('\n').filter((l) => l.includes('not found')).map((l) => l.trim()))]
+}
+
 async function installBrowserRuntime() {
   if (browserInstallState.running) return { ok: false, message: '安装正在进行中, 请稍后刷新状态' }
   const gate = checkBrowserResources('安装')
@@ -2717,8 +2742,18 @@ async function installBrowserRuntime() {
     const cli = path.join(BROWSER_PKG_DIR, 'cli.js')
     if (!existsSync(cli)) throw new Error(`未找到 playwright-core CLI: ${cli}`)
     await runBrowserCommand(process.execPath, [cli, 'install', 'chromium'], 'playwright install chromium')
+    browserInstallState.message = '安装系统依赖 (install-deps)...'
+    try {
+      await runBrowserCommand(process.execPath, [cli, 'install-deps', 'chromium'], 'playwright install-deps')
+    } catch (e) {
+      log(`[browser-install] install-deps 未成功 (继续 ldd 自检判定): ${e?.stack || e}`)
+    }
     const env = detectBrowserEnv()
     if (!env.ready) throw new Error(`安装结束但未检测到可用 Chromium (${env.chromium_path || '未找到'})`)
+    const missingLibs = verifyChromiumLibraries(env.chromium_path)
+    if (missingLibs.length) {
+      throw new Error(`系统缺少 Chromium 运行库: ${missingLibs.join('; ')} — 请以 root 执行 "${process.execPath} ${cli}" install-deps chromium (或按缺失库名用系统包管理器安装) 后重新安装`)
+    }
     browserInstallState = { running: false, started_at: browserInstallState.started_at, finished_at: Date.now(), ok: true, message: `就绪: playwright-core ${env.playwright_version}` }
     browserStats.install_count += 1
     browserStats.last_install_at = Date.now()
@@ -2752,7 +2787,7 @@ function parseBrowserCookies(cookieStr) {
   return out
 }
 
-async function executeBrowserFetchTask(payload, taskId = 0) {
+async function executeBrowserFetchTaskLocked(payload, taskId = 0) {
   const started = Date.now()
   const urlText = String(payload?.url || '')
   const cookieStr = String(payload?.cookie || '')
@@ -2762,7 +2797,6 @@ async function executeBrowserFetchTask(payload, taskId = 0) {
     log(`浏览器抓取任务${taskId ? ` #${taskId}` : ''} 失败 (${Date.now() - started}ms): ${err}`)
     return { ok: false, data: { error: err, responses: [], set_cookie: [] } }
   }
-  if (browserFetchRunning) return fail('已有浏览器抓取任务在执行, 本轮跳过以保护服务器内存')
   if (!cookieStr) return fail('任务缺少账号 Cookie')
   if (!captureApis.length) return fail('任务缺少合法 capture_apis')
   let target
@@ -2808,7 +2842,7 @@ async function executeBrowserFetchTask(payload, taskId = 0) {
         '--disable-sync',
         '--no-first-run',
         '--no-default-browser-check',
-        '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints',
+        '--disable-features=Translate,BackForwardCache,AcceptCHFrame',
         '--renderer-process-limit=1',
         '--js-flags=--max-old-space-size=256',
       ],
@@ -2833,9 +2867,15 @@ async function executeBrowserFetchTask(payload, taskId = 0) {
       }).catch((e) => log(`[browser_fetch] 响应体读取失败 (${api}): ${e?.stack || e}`)))
     })
     await page.goto(urlText, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
-    // 个人主页评价需点「信用及评价」才会发出 trade.rate.list, 与原项目一致 (失败不致命)
+    // 个人主页评价需点「信用及评价」才会发出 trade.rate.list, 与原项目一致 (失败不致命)。
+    // 闲鱼把该文字渲染成 textReal + textShadow 双图层, 真实层被阴影层拦截 pointer events,
+    // Playwright 物理点击必然超时; 改为等待元素出现后用 JS 原生 click 绕过 hit-testing。
     if (target.pathname === '/personal' && captureApis.includes('mtop.idle.web.trade.rate.list')) {
-      await page.getByText('信用及评价', { exact: false }).first().click({ timeout: 2500 }).catch((e) => log(`[browser_fetch] 评价选项卡点击未执行: ${e?.message || e}`))
+      const findTabSrc = "(() => [...document.querySelectorAll('div,span,a')].find((n) => n.childElementCount === 0 && (n.textContent || '').trim() === '信用及评价') || null)"
+      await page.waitForFunction(`!!${findTabSrc}`, { timeout: 3000 })
+        .then(() => page.evaluate(`(() => { const el = ${findTabSrc}; if (el) el.click(); return !!el })()`))
+        .then((clicked) => { if (!clicked) log('[browser_fetch] 页面未找到「信用及评价」选项卡') })
+        .catch((e) => log(`[browser_fetch] 评价选项卡点击未执行: ${e?.message || e}`))
     }
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline && (captured.size < captureApis.length || pending.length)) {
@@ -2851,11 +2891,21 @@ async function executeBrowserFetchTask(payload, taskId = 0) {
     log(`浏览器抓取任务${taskId ? ` #${taskId}` : ''}: ${target.pathname} → 捕获 ${responses.map((r) => `${r.api}:${r.status}(${(r.text.length / 1024).toFixed(1)}KB)`).join(', ')} (${ms}ms)`)
     return { ok: true, data: { responses, set_cookie: setCookie } }
   } catch (e) {
-    return fail(`浏览器抓取异常: ${e?.stack || e}`)
+    const msg = String(e?.message || e)
+    let hint = ''
+    if (msg.includes('SIGSEGV') || msg.includes('Target page, context or browser has been closed')) {
+      hint = ' — Chromium 启动即崩溃, 绝大多数是系统缺少运行库 (libnss3/libgbm1/libasound2 等), 请在面板重新「下载安装」(已含 install-deps) 或以 root 执行 install-deps chromium'
+    }
+    return fail(`浏览器抓取异常: ${msg}${hint}`)
   } finally {
     if (browser) await browser.close().catch((err) => log(`浏览器关闭失败: ${err?.stack || err}`))
     browserFetchRunning = false
   }
+}
+
+/** 对外入口: 浏览器任务进串行队列, 依次执行。 */
+function executeBrowserFetchTask(payload, taskId = 0) {
+  return withBrowserLock(() => executeBrowserFetchTaskLocked(payload, taskId))
 }
 
 /**

@@ -18,14 +18,9 @@ export default defineEventHandler(
     const engine = await requireEngine(event)
     const db = await getDb()
 
-    // 过期清理: 写入/领取超 120s 仍 pending/running 判 expired (代理中断/无代理在线)
-    await db
-      .run(
-        `UPDATE engine_tasks SET status = 'expired', updated_at = CURRENT_TIMESTAMP
-         WHERE status IN ('pending', 'running')
-           AND updated_at < datetime('now', '-120 seconds')`,
-      )
-      .catch(() => {})
+    // 过期任务不在此清理: 领取查询已带 `updated_at >= -120s` 过滤, 天然领不到过期任务;
+    // pending/running → expired 的标记由后台各任务分发入口的 sweepStaleTasks 统一完成
+    // (代理本端点每 3s 轮询一次, 每次重复执行过期扫描 UPDATE 是不必要的 D1 读取开销)。
 
     // 原子领取: 先查候选再逐条 CAS 置 running (SQLite/D1 无 RETURNING 多行兼容写法,
     // 代理单实例轮询下竞争窗口极小; CAS 保证幂等, 双领不可能)

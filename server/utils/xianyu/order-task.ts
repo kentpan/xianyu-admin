@@ -80,6 +80,13 @@ async function sweepStaleTasks(db: Awaited<ReturnType<typeof getDb>>): Promise<v
 const TASK_TIMEOUT_CAP_MS = 25_000
 
 /**
+ * 浏览器抓取任务等待硬上限: 代理侧 Chromium 串行执行单任务 10~22s, 监控多运行并行下发时
+ * 任务会在代理排队 (单实例锁), 等待 = 排队 + 执行, 25s 必然间歇性超时。CF HTTP 请求无
+ * wall-clock 硬限制 (SSE 长连接已验证), 提额到 90s; 须小于 sweepStaleTasks 的 120s 过期线。
+ */
+const BROWSER_TASK_TIMEOUT_CAP_MS = 90_000
+
+/**
  * 通用任务分发: 写任务行 + 轮询等待代理回报 (同步语义, 调用方无感知)。
  * 超时/失败不抛异常 — errors 如实携带原因, data 可能为空。
  */
@@ -208,10 +215,10 @@ export interface BrowserFetchResult {
 export async function browserFetchTask(
   db: Awaited<ReturnType<typeof getDb>>,
   payload: BrowserFetchPayload,
-  timeoutMs = 25_000,
+  timeoutMs = 90_000,
 ): Promise<BrowserFetchResult> {
   const empty: BrowserFetchResult = { ok: false, responses: [], setCookie: [], errors: [] }
-  const waitMs = Math.min(Math.max(timeoutMs, 3_000), TASK_TIMEOUT_CAP_MS)
+  const waitMs = Math.min(Math.max(timeoutMs, 3_000), BROWSER_TASK_TIMEOUT_CAP_MS)
   const active = await db
     .get<{ id: number }>('SELECT id FROM engines WHERE is_active = 1 AND enabled = 1 AND slug != ?', ['builtin'])
     .catch((e: any) => {
@@ -243,7 +250,9 @@ export async function browserFetchTask(
 
   const deadline = Date.now() + waitMs
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 400))
+    // 轮询间隔 1s: 浏览器任务等待窗口最长 90s, 400ms 轮询会产生 225 次/任务的 D1 读取,
+    // 1s 间隔降为 90 次; 相比 10~22s 级的浏览器执行耗时, 额外延迟可忽略
+    await new Promise((r) => setTimeout(r, 1000))
     const row = await db
       .get<{ status: string; result: string }>('SELECT status, result FROM engine_tasks WHERE id = ?', [taskId])
       .catch((e: any) => {

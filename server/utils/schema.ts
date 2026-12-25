@@ -743,6 +743,7 @@ const SCHEMA: string[] = [
     finished_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_monitor_runs_status ON monitor_runs(status, id)`,
   `CREATE INDEX IF NOT EXISTS idx_monitor_runs_task ON monitor_runs(task_id, id)`,
   // 单次运行内搜索到的商品: stage 0=搜索基础信息 / 1=已取详情 / 2=已取卖家主页 / 3=处理完成
   `CREATE TABLE IF NOT EXISTS monitor_run_items (

@@ -846,6 +846,7 @@ CREATE INDEX IF NOT EXISTS idx_imconv_account ON im_conversations(cookie_id, upd
 CREATE INDEX IF NOT EXISTS idx_immsg_chat ON im_messages(cookie_id, chat_id, id);
 CREATE INDEX IF NOT EXISTS idx_kbgi_item ON kb_group_items(cookie_id, item_id);
 CREATE INDEX IF NOT EXISTS idx_inapp_user_created ON in_app_notifications(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_monitor_runs_status ON monitor_runs(status, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_runs_task ON monitor_runs(task_id, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_run_items_run ON monitor_run_items(run_id, stage, id);
 CREATE INDEX IF NOT EXISTS idx_monitor_results_task ON monitor_results(task_id, is_recommended, last_seen_at);

@@ -152,6 +152,44 @@ async function isD1QuotaNearLimit(db: Db): Promise<boolean> {
 const iso = (ms: number) => new Date(ms).toISOString()
 const nowIso = () => iso(Date.now())
 
+/**
+ * 历史数据低频清理 (免费层 D1 读取/存储额度保护): 每次监控 tick 以 1/180 概率触发
+ * (~30 分钟一次, 依赖随机数节流, 无需持久化状态)。
+ * - monitor_runs / monitor_run_items: 删除 7 天前已完成 (success/failed) 的运行及明细;
+ * - engine_tasks: 删除 1 小时前的终态行 (done/failed/expired, 含代理领走未回报的残留)。
+ * 表规模受控后, 所有按条件查询的扫描行数同步受控。
+ */
+const HISTORY_RETENTION_DAYS = 7
+const HISTORY_CLEANUP_CHANCE = 1 / 180
+
+async function cleanupMonitorHistory(db: Db): Promise<void> {
+  try {
+    const runCutoff = iso(Date.now() - HISTORY_RETENTION_DAYS * 86_400_000)
+    const items = await db.run(
+      `DELETE FROM monitor_run_items WHERE run_id IN (
+         SELECT id FROM monitor_runs WHERE status IN ('success', 'failed')
+           AND finished_at IS NOT NULL AND finished_at < ?
+       )`,
+      [runCutoff],
+    )
+    const runs = await db.run(
+      `DELETE FROM monitor_runs WHERE status IN ('success', 'failed')
+         AND finished_at IS NOT NULL AND finished_at < ?`,
+      [runCutoff],
+    )
+    const tasks = await db.run(
+      `DELETE FROM engine_tasks WHERE status IN ('done', 'failed', 'expired')
+         AND updated_at < datetime('now', '-1 hours')`,
+    )
+    const i = Number(items?.changes || 0)
+    const r = Number(runs?.changes || 0)
+    const t = Number(tasks?.changes || 0)
+    if (i || r || t) console.log(`[monitor] 历史数据清理: monitor_run_items ${i} 行, monitor_runs ${r} 行, engine_tasks ${t} 行`)
+  } catch (e) {
+    console.error(`[monitor] 历史数据清理失败: ${e?.stack || e}`)
+  }
+}
+
 function parseJson<T>(text: string | null | undefined, fallback: T): T {
   if (!text) return fallback
   try {
@@ -884,6 +922,7 @@ export async function monitorTick(budgetMs: number): Promise<MonitorTickResult> 
   try {
     const db = await getDb()
     const deadline = Date.now() + budgetMs
+    if (Math.random() < HISTORY_CLEANUP_CHANCE) await cleanupMonitorHistory(db)
     await expireStaleRuns(db)
     // 免费层 D1 额度保护: 达到 80% 时不再启动新运行, 已运行任务继续推进收尾
     const quotaGuard = await isD1QuotaNearLimit(db)
