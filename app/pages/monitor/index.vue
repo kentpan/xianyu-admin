@@ -925,7 +925,7 @@ function openEdit(t: MonitorTask) {
     min_price: t.min_price || '',
     max_price: t.max_price || '',
     region: t.region || '',
-    cookie_id: options.accounts.length && t.cookie_id && !options.accounts.some((a) => a.id === t.cookie_id) ? '' : (t.cookie_id || ''),
+    cookie_id: options.value.accounts.length && t.cookie_id && !options.value.accounts.some((a) => a.id === t.cookie_id) ? '' : (t.cookie_id || ''),
     ai_config_id: Number(t.ai_config_id) || 0,
     notify_channel_ids: [...(t.notify_channel_ids || [])],
     cron: t.cron || '',
