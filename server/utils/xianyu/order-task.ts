@@ -179,6 +179,103 @@ export function taskChannelTransport(
   }
 }
 
+export interface BrowserFetchPayload {
+  cookie: string
+  url: string
+  capture_apis: string[]
+  timeout_ms?: number
+}
+
+export interface BrowserFetchResponse {
+  api: string
+  url: string
+  status: number
+  text: string
+}
+
+export interface BrowserFetchResult {
+  ok: boolean
+  responses: BrowserFetchResponse[]
+  setCookie: string[]
+  errors: string[]
+}
+
+/**
+ * 浏览器抓取任务分发 (browser_fetch): 仅用于 mtop HTTP 直连必触发 RGV587 风控的
+ * 商品详情/卖家主页。与 http_fetch 任务完全隔离 — 代理本机 Playwright+Chromium 打开
+ * 闲鱼页面拦截目标 mtop 原始响应文本回报, 解析主权 100% 留在后台。
+ */
+export async function browserFetchTask(
+  db: Awaited<ReturnType<typeof getDb>>,
+  payload: BrowserFetchPayload,
+  timeoutMs = 25_000,
+): Promise<BrowserFetchResult> {
+  const empty: BrowserFetchResult = { ok: false, responses: [], setCookie: [], errors: [] }
+  const waitMs = Math.min(Math.max(timeoutMs, 3_000), TASK_TIMEOUT_CAP_MS)
+  const active = await db
+    .get<{ id: number }>('SELECT id FROM engines WHERE is_active = 1 AND enabled = 1 AND slug != ?', ['builtin'])
+    .catch((e: any) => {
+      console.error(`[browser_fetch] 查询活跃代理引擎失败: ${e?.stack || e}`)
+      return null
+    })
+  if (!active) {
+    empty.errors.push('无启用且活跃的独立代理引擎 — 浏览器抓取需要代理本机安装 Playwright + Chromium')
+    return empty
+  }
+
+  await sweepStaleTasks(db)
+  let taskId = 0
+  try {
+    const ins = await db.run(
+      `INSERT INTO engine_tasks (type, payload, status, engine_id) VALUES ('browser_fetch', ?, 'pending', ?)`,
+      [JSON.stringify(payload), active.id],
+    )
+    taskId = Number(ins?.lastInsertId || 0)
+  } catch (e: any) {
+    console.error(`[browser_fetch] 任务写入失败: ${e?.stack || e}`)
+    empty.errors.push(`浏览器抓取任务写入失败: ${String(e?.message || e).slice(0, 120)}`)
+    return empty
+  }
+  if (!taskId) {
+    empty.errors.push('浏览器抓取任务写入失败: 未取到任务ID')
+    return empty
+  }
+
+  const deadline = Date.now() + waitMs
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 400))
+    const row = await db
+      .get<{ status: string; result: string }>('SELECT status, result FROM engine_tasks WHERE id = ?', [taskId])
+      .catch((e: any) => {
+        console.error(`[browser_fetch] 查询任务 #${taskId} 失败: ${e?.stack || e}`)
+        return null
+      })
+    if (!row) {
+      empty.errors.push(`浏览器抓取任务 #${taskId} 行丢失`)
+      return empty
+    }
+    if (row.status === 'done' || row.status === 'failed' || row.status === 'expired') {
+      let data: any = {}
+      try {
+        data = row.result ? parseLosslessJson(String(row.result)) : {}
+      } catch (e: any) {
+        console.error(`[browser_fetch] 任务 #${taskId} 结果解析失败: ${e?.stack || e}`)
+      }
+      await db.run('DELETE FROM engine_tasks WHERE id = ?', [taskId]).catch((e: any) => console.error(`[browser_fetch] 清理任务 #${taskId} 失败: ${e?.message || e}`))
+      const responses = Array.isArray(data?.responses) ? data.responses : []
+      const setCookie = Array.isArray(data?.set_cookie) ? data.set_cookie.map(String) : []
+      const errors = Array.isArray(data?.errors) ? data.errors.map(String) : []
+      if (row.status !== 'done') {
+        errors.push(String(data?.error || `代理浏览器抓取${row.status === 'expired' ? '任务过期 (代理未及时领取/回报)' : '执行失败'}`))
+      }
+      return { ok: row.status === 'done', responses, setCookie, errors }
+    }
+  }
+  await db.run('DELETE FROM engine_tasks WHERE id = ?', [taskId]).catch((e: any) => console.error(`[browser_fetch] 清理超时任务 #${taskId} 失败: ${e?.message || e}`))
+  empty.errors.push('浏览器抓取任务等待超时 (代理未及时领取/回报), 请检查代理浏览器通道状态')
+  return empty
+}
+
 /**
  * 经任务通道拉取卖家订单列表 (逐页透传): Cookie 以数据库为唯一真源, 请求由后台
  * mtopCall 构造并签名 (含 _m_h5_tk 轮换/token 过期重试), 代理只做原样转发, 响应

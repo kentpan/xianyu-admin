@@ -117,6 +117,19 @@ const PAGE_DELAY_MS: [number, number] = [8000, 12000]
 const MAX_ERRORS_KEPT = 20
 const TICK_START_LIMIT = 3
 const HISTORY_WINDOW_DAYS = 30
+const ACCOUNT_RETRY_DELAY_MS = 1500
+const D1_TRANSIENT_RETRY_MS = 8000
+
+const RISK_CONTROL_PATTERN = /RGV587_ERROR|FAIL_SYS_USER_VALIDATE|被挤爆啦|baxia-dialog|J_MIDDLEWARE_FRAME_WIDGET/i
+const TRANSIENT_DB_PATTERN = /D1_ERROR|Currently processing a long-running import|database is locked|SQLITE_BUSY|too many concurrent/i
+
+function isRiskControlError(message: string): boolean {
+  return RISK_CONTROL_PATTERN.test(String(message || ''))
+}
+
+function isTransientDbError(e: any): boolean {
+  return TRANSIENT_DB_PATTERN.test(String(e?.message || e || ''))
+}
 
 let tickInProgress = false
 let quotaWarnDay = ''
@@ -610,6 +623,10 @@ async function itemStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOu
     return { finished: true, waitMs: 0 }
   }
   ctx.useAccount(run.pages_done + item.id + item.stage)
+  if (!ctx.currentAccount) {
+    await failRun(db, ctx, run, `闲鱼风控拦截: 全部 ${ctx.poolSize} 个启用账号均不可用, 终止本轮运行`)
+    return { finished: true, waitMs: 0 }
+  }
   const markDone = async (error: string, delayMs?: [number, number]) => {
     if (error) {
       ctx.stats.failed += 1
@@ -618,6 +635,14 @@ async function itemStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOu
     }
     await saveRunProgress(db, run, { stats: JSON.stringify(ctx.stats) }, delayMs)
     await db.run('UPDATE monitor_run_items SET stage = 3, error = ?, updated_at = ? WHERE id = ?', [error, nowIso(), item.id])
+  }
+  const failOrStop = async (error: string): Promise<AdvanceOutcome> => {
+    if (isRiskControlError(error) && ctx.riskBlockedAccounts.size >= ctx.poolSize) {
+      await failRun(db, ctx, run, `闲鱼风控拦截 (商品 ${item.item_id}): 全部 ${ctx.poolSize} 个启用账号均失败 — ${error}`)
+      return { finished: true, waitMs: 0 }
+    }
+    await markDone(error, ITEM_DELAY_MS)
+    return { finished: false, waitMs: 0 }
   }
 
   if (item.stage === 0) {
@@ -628,12 +653,9 @@ async function itemStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOu
       await db.run('UPDATE monitor_run_items SET stage = 3, updated_at = ? WHERE id = ?', [nowIso(), item.id])
       return { finished: false, waitMs: 0 }
     }
-    const d = await fetchMonitorDetail(ctx.cookieStr, item.item_id, ctx.transport())
+    const d = await fetchWithAccountRetry(ctx, `商品 ${item.item_id} 详情`, () => fetchMonitorDetail(db, ctx.cookieStr, item.item_id))
     await ctx.rotateCookie(d.cookieStr)
-    if (!d.ok) {
-      await markDone(d.error, ITEM_DELAY_MS)
-      return { finished: false, waitMs: 0 }
-    }
+    if (!d.ok) return failOrStop(d.error)
     ctx.stats.new_items += 1
     await db.run('UPDATE monitor_run_items SET detail = ?, stage = 1, updated_at = ? WHERE id = ?', [JSON.stringify(d.detail), nowIso(), item.id])
     await saveRunProgress(db, run, { stats: JSON.stringify(ctx.stats) }, ITEM_DELAY_MS)
@@ -642,12 +664,9 @@ async function itemStep(db: Db, ctx: RunContext, run: RunRow): Promise<AdvanceOu
 
   if (item.stage === 1) {
     const detail = parseJson<Json>(item.detail, {})
-    const s = await fetchSellerProfile(ctx.cookieStr, String(detail.seller_id || ''), ctx.transport())
+    const s = await fetchWithAccountRetry(ctx, `商品 ${item.item_id} 卖家主页`, () => fetchSellerProfile(db, ctx.cookieStr, String(detail.seller_id || '')))
     await ctx.rotateCookie(s.cookieStr)
-    if (!s.ok) {
-      await markDone(s.error, ITEM_DELAY_MS)
-      return { finished: false, waitMs: 0 }
-    }
+    if (!s.ok) return failOrStop(s.error)
     await db.run('UPDATE monitor_run_items SET seller = ?, stage = 2, updated_at = ? WHERE id = ?', [JSON.stringify(s.seller), nowIso(), item.id])
     await saveRunProgress(db, run, { stats: JSON.stringify(ctx.stats) }, ITEM_DELAY_MS)
     return { finished: false, waitMs: 0 }
@@ -665,7 +684,9 @@ async function finishRun(db: Db, ctx: RunContext, run: RunRow): Promise<void> {
     run.id,
   ])
   if (!done || Number(done.changes) !== 1) return
-  await db.run('UPDATE monitor_tasks SET is_running = 0, last_run_at = ?, last_error = ?, consecutive_failures = 0, next_run_at = ?, updated_at = ? WHERE id = ? AND is_running = 1', [
+  await db.run(`UPDATE monitor_tasks SET is_running = 0, last_run_at = ?, last_error = ?, consecutive_failures = 0, next_run_at = ?, updated_at = ?
+                WHERE id = ? AND is_running = 1
+                  AND NOT EXISTS (SELECT 1 FROM monitor_runs r WHERE r.task_id = monitor_tasks.id AND r.status IN ('queued', 'running'))`, [
     nowIso(),
     '',
     nextRunIso(ctx.task.cron),
@@ -691,7 +712,9 @@ async function failRun(db: Db, ctx: RunContext, run: RunRow, message: string): P
   const failures = Number(ctx.task.consecutive_failures || 0) + 1
   const paused = failures >= ctx.settings.failureThreshold ? iso(Date.now() + ctx.settings.failurePauseSeconds * 1000) : ctx.task.paused_until
   await db.run(
-    'UPDATE monitor_tasks SET is_running = 0, last_run_at = ?, last_error = ?, consecutive_failures = ?, paused_until = ?, next_run_at = ?, updated_at = ? WHERE id = ?',
+    `UPDATE monitor_tasks SET is_running = 0, last_run_at = ?, last_error = ?, consecutive_failures = ?, paused_until = ?, next_run_at = ?, updated_at = ?
+     WHERE id = ? AND is_running = 1
+       AND NOT EXISTS (SELECT 1 FROM monitor_runs r WHERE r.task_id = monitor_tasks.id AND r.status IN ('queued', 'running'))`,
     [nowIso(), message.slice(0, 1000), failures, paused, nextRunIso(ctx.task.cron), nowIso(), ctx.task.id],
   )
   ctx.task.consecutive_failures = failures
@@ -720,9 +743,30 @@ interface RunContext {
   stats: RunStats
   cookieStr: string
   currentAccount: { id: string; value: string } | null
+  poolSize: number
+  triedAccounts: Set<string>
+  riskBlockedAccounts: Set<string>
   useAccount: (stepSeq: number) => void
+  nextAccount: () => boolean
   transport: () => MtopTransport | undefined
   rotateCookie: (next: string) => Promise<void>
+}
+
+async function fetchWithAccountRetry<T extends { ok: boolean; error: string; cookieStr: string }>(
+  ctx: RunContext,
+  label: string,
+  call: () => Promise<T>,
+): Promise<T> {
+  let r = await call()
+  while (!r.ok && isRiskControlError(r.error)) {
+    await ctx.rotateCookie(r.cookieStr)
+    if (ctx.currentAccount) ctx.riskBlockedAccounts.add(ctx.currentAccount.id)
+    if (!ctx.nextAccount()) break
+    console.warn(`[monitor] ${label} 触发风控, 切换账号 ${ctx.currentAccount?.id || '未知'} 重试`)
+    await new Promise((resolve) => setTimeout(resolve, ACCOUNT_RETRY_DELAY_MS))
+    r = await call()
+  }
+  return r
 }
 
 async function advanceRun(db: Db, run: RunRow, deadline: number): Promise<AdvanceOutcome> {
@@ -734,6 +778,14 @@ async function advanceRun(db: Db, run: RunRow, deadline: number): Promise<Advanc
   const settings = await loadMonitorSettings(db)
   const stats = parseStats(run.stats)
   const pool = await resolveAccountPool(db, task.cookie_id)
+  let accountIndex = 0
+  const pickAvailable = (start: number, skip: Set<string>): number => {
+    for (let step = 0; step < pool.length; step++) {
+      const idx = (start + step) % pool.length
+      if (!skip.has(pool[idx].id)) return idx
+    }
+    return -1
+  }
   const ctx: RunContext = {
     task,
     settings,
@@ -742,10 +794,33 @@ async function advanceRun(db: Db, run: RunRow, deadline: number): Promise<Advanc
     stats,
     cookieStr: '',
     currentAccount: null,
+    poolSize: pool.length,
+    triedAccounts: new Set<string>(),
+    riskBlockedAccounts: new Set<string>(),
     useAccount: (stepSeq: number) => {
-      const cur = pool[(run.id + stepSeq) % pool.length]
+      const idx = pickAvailable((run.id + stepSeq) % pool.length, ctx.riskBlockedAccounts)
+      ctx.triedAccounts.clear()
+      if (idx < 0) {
+        accountIndex = 0
+        ctx.currentAccount = null
+        ctx.cookieStr = ''
+        return
+      }
+      accountIndex = idx
+      const cur = pool[idx]
       ctx.currentAccount = cur
       ctx.cookieStr = cur.value
+      ctx.triedAccounts.add(cur.id)
+    },
+    nextAccount: () => {
+      const skip = new Set([...ctx.riskBlockedAccounts, ...ctx.triedAccounts])
+      const idx = pickAvailable(accountIndex + 1, skip)
+      if (idx < 0) return false
+      accountIndex = idx
+      ctx.currentAccount = pool[idx]
+      ctx.cookieStr = pool[idx].value
+      ctx.triedAccounts.add(pool[idx].id)
+      return true
     },
     transport: () => undefined,
     rotateCookie: async () => {},
@@ -785,6 +860,12 @@ async function advanceRun(db: Db, run: RunRow, deadline: number): Promise<Advanc
       }
     }
   } catch (e: any) {
+    if (isTransientDbError(e)) {
+      console.error(`[monitor] 运行 #${run.id} 遇到暂时性数据库不可用, 保留运行并退避重试: ${e?.stack || e}`)
+      await db.run("UPDATE monitor_runs SET not_before = ? WHERE id = ? AND status = 'running'", [iso(Date.now() + D1_TRANSIENT_RETRY_MS), run.id])
+        .catch((err: any) => console.error(`[monitor] 运行 #${run.id} 退避时间写回失败: ${err?.stack || err}`))
+      return { finished: false, waitMs: D1_TRANSIENT_RETRY_MS }
+    }
     console.error(`[monitor] 运行 #${run.id} 推进异常: ${e?.stack || e}`)
     await failRun(db, ctx, run, `运行异常: ${e?.message || e}`).catch((err: any) => console.error(`[monitor] 运行 #${run.id} 失败落库异常: ${err?.message || err}`))
     return { finished: true, waitMs: 0 }

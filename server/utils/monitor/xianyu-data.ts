@@ -6,9 +6,11 @@
  *   - 商品详情: mtop.taobao.idle.pc.detail → data.itemDO / data.sellerDO
  *   - 卖家主页: mtop.idle.web.user.page.head (self=false,userId) → data.module.base / data.kcUserId;
  *               mtop.idle.web.trade.rate.list (ratedUid=kcUserId) / mtop.idle.web.xyh.item.list (userId=kcUserId)
- * 传输层沿用 mtopCall 的 transport 抽象 (网关透传 / 任务通道 / 直连), 本文件不含任何传输决策。
+ * 商品详情/卖家主页走代理 browser_fetch 浏览器通道 (Playwright 拦截页面发出的原始 mtop 响应,
+ * 后台只做解析); 搜索仍走 mtopCall。本文件不含传输决策。
  */
-import { mtopCall, type MtopTransport } from '../xianyu/mtop'
+import { browserFetchTask } from '../xianyu/order-task'
+import { parseLosslessJson } from '../xianyu/lossless-json'
 
 export type Json = Record<string, any>
 
@@ -80,29 +82,30 @@ export interface MonitorDetailResult {
   detail: Json
 }
 
-/** 商品详情: 标准化为 AI 可读的商品信息对象; 失败时 ok=false 并带人话原因。 */
-export async function fetchMonitorDetail(
-  cookieStr: string,
-  itemId: string,
-  transport?: MtopTransport,
-): Promise<MonitorDetailResult> {
-  const r = await mtopCall<any>('mtop.taobao.idle.pc.detail', { itemId: String(itemId) }, cookieStr, {
-    method: 'POST',
-    transport,
-  })
-  const ret = retOf(r.raw)
-  if (!ret.includes('SUCCESS')) {
-    return { ok: false, error: `商品详情获取失败: ${ret || '无响应'}`, cookieStr: r.cookieStr, detail: {} }
+function browserCookie(setCookie: string[], fallback: string): string {
+  const joined = setCookie.filter(Boolean).join('; ').trim()
+  return joined || fallback
+}
+
+function parseBrowserResponse(text: string): any {
+  try {
+    return parseLosslessJson(text)
+  } catch (e: any) {
+    console.error(`[monitor] 浏览器抓取响应 JSON 解析失败: ${e?.stack || e} | 原文前 200: ${String(text || '').slice(0, 200)}`)
+    return {}
   }
-  const itemDO = r.data?.itemDO || {}
-  const sellerDO = r.data?.sellerDO || {}
+}
+
+function parseMonitorDetail(raw: any): Json {
+  const itemDO = raw?.data?.itemDO || {}
+  const sellerDO = raw?.data?.sellerDO || {}
   const imageUrls: string[] = []
   for (const img of Array.isArray(itemDO.imageInfos) ? itemDO.imageInfos : []) {
     const url = String(safeGet(img, 'url') || '').trim()
     if (url && !imageUrls.includes(url)) imageUrls.push(url)
   }
   const addr = itemDO.itemAddrDTO || {}
-  const detail: Json = {
+  return {
     title: stripHtml(itemDO.title || ''),
     desc: String(itemDO.desc || '').trim(),
     want_count: safeGet(itemDO, 'wantCnt'),
@@ -114,7 +117,29 @@ export async function fetchMonitorDetail(
     seller_credit: String(safeGet(sellerDO, 'zhimaLevelInfo', 'levelName') || ''),
     seller_reg_days: formatRegistrationDays(safeGet(sellerDO, 'userRegDay')),
   }
-  return { ok: true, error: '', cookieStr: r.cookieStr, detail }
+}
+
+/** 商品详情: 经代理 browser_fetch 浏览器通道捕获页面原始 mtop 响应, 由后台标准化。 */
+export async function fetchMonitorDetail(
+  db: Awaited<ReturnType<typeof import('../db').getDb>>,
+  cookieStr: string,
+  itemId: string,
+): Promise<MonitorDetailResult> {
+  const r = await browserFetchTask(db, {
+    cookie: cookieStr,
+    url: itemWebLink(itemId),
+    capture_apis: ['mtop.taobao.idle.pc.detail'],
+  })
+  const nextCookie = browserCookie(r.setCookie, cookieStr)
+  if (!r.ok) return { ok: false, error: `商品详情浏览器抓取失败: ${r.errors.join('; ') || '无响应'}`, cookieStr: nextCookie, detail: {} }
+  const resp = r.responses.find((x) => x.api === 'mtop.taobao.idle.pc.detail')
+  if (!resp) return { ok: false, error: '商品详情浏览器抓取失败: 未捕获 mtop.taobao.idle.pc.detail 响应', cookieStr: nextCookie, detail: {} }
+  const raw = parseBrowserResponse(resp.text)
+  const ret = retOf(raw)
+  if (!ret.includes('SUCCESS')) {
+    return { ok: false, error: `商品详情获取失败: ${ret || '无响应'}`, cookieStr: nextCookie, detail: {} }
+  }
+  return { ok: true, error: '', cookieStr: nextCookie, detail: parseMonitorDetail(raw) }
 }
 
 export interface MonitorSellerResult {
@@ -201,63 +226,57 @@ function parseSellerItems(cards: any[]): Json[] {
     .filter((it) => it.id)
 }
 
-/** 卖家主页: 头部摘要 + 首页在售/已售商品 + 首页评价 (含好评率统计)。 */
+/** 卖家主页: 经代理 browser_fetch 浏览器通道捕获个人主页原始 mtop 响应, 由后台标准化。 */
 export async function fetchSellerProfile(
+  db: Awaited<ReturnType<typeof import('../db').getDb>>,
   cookieStr: string,
   userId: string,
-  transport?: MtopTransport,
 ): Promise<MonitorSellerResult> {
   const empty: MonitorSellerResult = { ok: false, error: '', cookieStr, seller: {} }
   if (!userId) return { ...empty, error: '卖家 ID 为空, 无法采集卖家主页' }
-  const call = async (api: string, data: object) => {
-    const r = await mtopCall<any>(api, data, cookieStr, { transport })
-    const ret = retOf(r.raw)
-    if (!ret.includes('SUCCESS')) throw new Error(`${api} 返回失败: ${ret || '无响应'}`)
-    return r
-  }
-  let headRaw: any
-  let cookie = cookieStr
-  try {
-    headRaw = await call('mtop.idle.web.user.page.head', { self: false, userId: String(userId) })
-    cookie = headRaw.cookieStr
-  } catch (e: any) {
-    return { ...empty, cookieStr: cookie, error: `卖家主页获取失败: ${e?.message || e}` }
-  }
+  const r = await browserFetchTask(db, {
+    cookie: cookieStr,
+    url: `https://www.goofish.com/personal?userId=${encodeURIComponent(String(userId))}`,
+    capture_apis: ['mtop.idle.web.user.page.head', 'mtop.idle.web.trade.rate.list', 'mtop.idle.web.xyh.item.list'],
+  })
+  const nextCookie = browserCookie(r.setCookie, cookieStr)
+  if (!r.ok) return { ...empty, cookieStr: nextCookie, error: `卖家主页浏览器抓取失败: ${r.errors.join('; ') || '无响应'}` }
+  const headResp = r.responses.find((x) => x.api === 'mtop.idle.web.user.page.head')
+  if (!headResp) return { ...empty, cookieStr: nextCookie, error: '卖家主页浏览器抓取失败: 未捕获 mtop.idle.web.user.page.head 响应' }
+  const headRaw = parseBrowserResponse(headResp.text)
+  const ret = retOf(headRaw)
+  if (!ret.includes('SUCCESS')) return { ...empty, cookieStr: nextCookie, error: `卖家主页获取失败: ${ret || '无响应'}` }
   const head = headRaw.data || {}
   const seller: Json = parseSellerHead(head)
   const kcUserId = String(head.kcUserId || userId)
   // 评价与在售列表属于增强信息: 单项失败不影响已取得的头部摘要, 失败原因如实记录
-  try {
-    const rates = await call('mtop.idle.web.trade.rate.list', {
-      rateType: 0,
-      ratedUid: kcUserId,
-      raterType: 0,
-      rowsPerPage: 20,
-      pageNumber: 1,
-      foldFlag: 0,
-      fishAdCode: '330110',
-      extraTag: '',
-    })
-    cookie = rates.cookieStr
-    const parsed = parseRatings(Array.isArray(rates.data?.cardList) ? rates.data.cardList : [])
-    seller.ratings = parsed.list
-    Object.assign(seller, parsed.reputation)
-  } catch (e: any) {
-    seller.ratings_error = String(e?.message || e)
+  const ratesResp = r.responses.find((x) => x.api === 'mtop.idle.web.trade.rate.list')
+  if (ratesResp) {
+    const ratesRaw = parseBrowserResponse(ratesResp.text)
+    const ratesRet = retOf(ratesRaw)
+    if (ratesRet.includes('SUCCESS')) {
+      const parsed = parseRatings(Array.isArray(ratesRaw.data?.cardList) ? ratesRaw.data.cardList : [])
+      seller.ratings = parsed.list
+      Object.assign(seller, parsed.reputation)
+    } else {
+      seller.ratings_error = `mtop.idle.web.trade.rate.list 返回失败: ${ratesRet || '无响应'}`
+    }
+  } else {
+    seller.ratings_error = '未捕获 mtop.idle.web.trade.rate.list 响应'
   }
-  try {
-    const items = await call('mtop.idle.web.xyh.item.list', {
-      needGroupInfo: false,
-      pageNumber: 1,
-      userId: kcUserId,
-      pageSize: 20,
-    })
-    cookie = items.cookieStr
-    seller.items = parseSellerItems(Array.isArray(items.data?.cardList) ? items.data.cardList : [])
-  } catch (e: any) {
-    seller.items_error = String(e?.message || e)
+  const itemsResp = r.responses.find((x) => x.api === 'mtop.idle.web.xyh.item.list')
+  if (itemsResp) {
+    const itemsRaw = parseBrowserResponse(itemsResp.text)
+    const itemsRet = retOf(itemsRaw)
+    if (itemsRet.includes('SUCCESS')) {
+      seller.items = parseSellerItems(Array.isArray(itemsRaw.data?.cardList) ? itemsRaw.data.cardList : [])
+    } else {
+      seller.items_error = `mtop.idle.web.xyh.item.list 返回失败: ${itemsRet || '无响应'}`
+    }
+  } else {
+    seller.items_error = '未捕获 mtop.idle.web.xyh.item.list 响应'
   }
-  return { ok: true, error: '', cookieStr: cookie, seller }
+  return { ok: true, error: '', cookieStr: nextCookie, seller }
 }
 
 /* ------------------------------ 价格参考 (原项目 price_history_service) ------------------------------ */

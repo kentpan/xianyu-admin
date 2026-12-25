@@ -11,7 +11,9 @@
  *      回收决策动作; 所有解析在后台完成
  *   4. 按 delay_ms 人化执行动作 (发文本/发图片, 串行队列 + 滑动窗口限速)
  *   5. GET  /api/engine/tasks   — 领取后台下发任务: http_fetch (后台构造好的签名 HTTP
- *      请求原样转发, 原始响应文本原样回报, 不读不改) / send_message (WS 发文本)
+ *      请求原样转发, 原始响应文本原样回报, 不读不改) / send_message (WS 发文本) /
+ *      browser_fetch (本机 Playwright+Chromium 打开闲鱼页面拦截原始 mtop 响应回报,
+ *      仅商品详情/卖家主页使用; Playwright+Chromium 由 Web 面板在脚本同目录安装)
  *   6. POST /gateway 透传网关 (选填, XY_PROXY_PORT) — 同语义: 后台构造请求, 本机转发,
  *      原始响应回传
  *   7. Web 管理面板 (v2.2.0, 选填 XY_PROXY_ADMIN_SECRET) — 与 /health、/gateway 共用
@@ -19,8 +21,9 @@
  *      保存后重启进程生效) / 详细日志手动刷新 / 上传 xianyu-proxy.mjs 覆盖 (旧文件时间戳
  *      改名备份, node --check 预检) / 停止·启动·重启服务 / 重启进程
  *   8. GET /api/engine/monitor/tick — 市场监控定时推进 (v3.0.1): 后台 (CF Pages) 无常驻进程时,
- *      由本代理按间隔触发监控任务的到期运行与流水线推进 (抓取请求经 http_fetch 任务通道透传,
- *      解析/AI 判定/通知全部在后台), 运行进行中自动加快推进频率
+ *      由本代理按间隔触发监控任务的到期运行与流水线推进 (搜索经 http_fetch 透传,
+ *      商品详情/卖家主页经 browser_fetch 浏览器抓取, 解析/AI 判定/通知全部在后台),
+ *      运行进行中自动加快推进频率
  *
  * 部署: 上传本文件到任意能出网的机器 (Node ≥ 20; Node 20 若无内置 WebSocket
  * 请在同目录 `npm i ws`), 配好环境变量后 `node xianyu-proxy.mjs`。
@@ -75,8 +78,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
 import dns from 'node:dns'
-import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, statfsSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
+import { createRequire } from 'node:module'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -487,19 +491,29 @@ const FALLBACK_UA =
 let _uaInfo = null
 
 function findChromiumBinary() {
-  const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH || '', path.join(os.homedir(), '.cache', 'ms-playwright')].filter(Boolean)
+  const roots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH || '',
+    path.join(os.homedir(), '.cache', 'ms-playwright'),
+    path.join(SCRIPT_DIR, '.playwright-browsers'),
+  ].filter(Boolean)
+  const bins = process.platform === 'darwin'
+    ? ['chrome-mac/Chromium.app/Contents/MacOS/Chromium']
+    : process.platform === 'win32'
+      ? ['chrome-win/chrome.exe']
+      : ['chrome-linux64/chrome', 'chrome-linux/chrome']
   for (const root of roots) {
     if (!existsSync(root)) continue
     let entries = []
     try {
       entries = readdirSync(root)
-    } catch {
+    } catch (e) {
+      log(`Chromium 目录读取失败: ${root} — ${e?.message || e}`)
       continue
     }
     for (const name of entries) {
       if (!/^chromium-\d+$/.test(name)) continue
-      for (const sub of ['chrome-linux64', 'chrome-linux']) {
-        const cand = path.join(root, name, sub, 'chrome')
+      for (const rel of bins) {
+        const cand = path.join(root, name, rel)
         if (existsSync(cand)) return cand
       }
     }
@@ -2512,6 +2526,338 @@ async function executeSendMessageTask(payload) {
   return { ok: true, data: {} }
 }
 
+/* ------------- 浏览器抓取通道 (browser_fetch): 同目录 Playwright + Chromium -------------
+ * 仅服务商品详情/卖家主页: 后台下发 cookie + 闲鱼页面 URL + 要捕获的 mtop api 列表,
+ * 本机真浏览器打开页面拦截原始 mtop 响应文本回报; 搜索/消息/订单仍走原有 http_fetch 与 WS。
+ */
+const BROWSER_PKG_DIR = path.join(SCRIPT_DIR, 'node_modules', 'playwright-core')
+const BROWSER_PKG_JSON = path.join(BROWSER_PKG_DIR, 'package.json')
+const BROWSER_BROWSERS_DIR = path.join(SCRIPT_DIR, '.playwright-browsers')
+const BROWSER_STATS_FILE = path.join(SCRIPT_DIR, '.xy-browser-stats.json')
+const BROWSER_INSTALL_LOG_FILE = path.join(SCRIPT_DIR, 'xianyu-browser-install.log')
+const BROWSER_ALLOWED_APIS = new Set([
+  'mtop.taobao.idle.pc.detail',
+  'mtop.idle.web.user.page.head',
+  'mtop.idle.web.trade.rate.list',
+  'mtop.idle.web.xyh.item.list',
+])
+let browserInstallState = { running: false, started_at: 0, finished_at: 0, ok: false, message: '' }
+let browserFetchRunning = false
+
+function getBrowserResources() {
+  let availableMb = Math.round(os.freemem() / 1024 / 1024)
+  let swapTotalMb = 0
+  let swapFreeMb = 0
+  if (process.platform === 'linux' && existsSync('/proc/meminfo')) {
+    try {
+      const info = readFileSync('/proc/meminfo', 'utf8')
+      const readKb = (key) => {
+        const m = info.match(new RegExp('^' + key + ':\\s+(\\d+)', 'm'))
+        if (!m) throw new Error(`/proc/meminfo 缺少 ${key}`)
+        return Math.round(Number(m[1]) / 1024)
+      }
+      availableMb = readKb('MemAvailable')
+      swapTotalMb = readKb('SwapTotal')
+      swapFreeMb = readKb('SwapFree')
+    } catch (e) {
+      log(`浏览器通道读取 /proc/meminfo 失败: ${e?.stack || e}`)
+      return { ok: false, error: `读取系统内存信息失败: ${e?.message || e}` }
+    }
+  }
+  let diskFreeMb
+  try {
+    const st = statfsSync(SCRIPT_DIR)
+    diskFreeMb = Math.round((Number(st.bavail) * Number(st.bsize)) / 1024 / 1024)
+  } catch (e) {
+    log(`浏览器通道读取磁盘空间失败: ${e?.stack || e}`)
+    return { ok: false, error: `读取磁盘空间失败: ${e?.message || e}` }
+  }
+  return {
+    ok: true,
+    total_mb: Math.round(os.totalmem() / 1024 / 1024),
+    available_mb: availableMb,
+    swap_total_mb: swapTotalMb,
+    swap_free_mb: swapFreeMb,
+    disk_free_mb: diskFreeMb,
+  }
+}
+
+function checkBrowserResources(stage) {
+  const r = getBrowserResources()
+  if (!r.ok) return { ok: false, message: `${stage}前资源检查失败: ${r.error}, 已中止以保护服务器`, resources: r }
+  const isInstall = stage === '安装'
+  const minPoolMb = isInstall ? 2500 : 1200
+  const minDiskMb = isInstall ? 1500 : 300
+  const hasEnoughSwap = r.swap_total_mb >= 1024
+  const hasEnoughRam = r.available_mb >= (isInstall ? 3000 : 2400)
+  const poolMb = r.available_mb + r.swap_free_mb
+  const resourceText = `可用内存 ${r.available_mb}MB / 总内存 ${r.total_mb}MB, Swap ${r.swap_free_mb}/${r.swap_total_mb}MB, 磁盘可用 ${r.disk_free_mb}MB`
+  if (r.disk_free_mb < minDiskMb) {
+    return { ok: false, message: `${stage}已拦截: 磁盘可用不足 ${minDiskMb}MB (${resourceText})`, resources: r }
+  }
+  if (!hasEnoughSwap && !hasEnoughRam) {
+    return { ok: false, message: `${stage}已拦截: 2c2G 等小内存机器必须先配置至少 1GB Swap, 否则 Chromium 会触发 OOM 拖垮服务器 (${resourceText})`, resources: r }
+  }
+  if (poolMb < minPoolMb) {
+    return { ok: false, message: `${stage}已拦截: 可用内存+Swap 不足 ${minPoolMb}MB (${resourceText})`, resources: r }
+  }
+  return { ok: true, resources: r }
+}
+
+const browserStats = (() => {
+  const blank = {
+    install_count: 0, last_install_at: 0, last_install_ok: false, install_error: '',
+    total: 0, success: 0, failed: 0, total_ms: 0, last_at: 0, last_error: '',
+  }
+  try {
+    const raw = JSON.parse(readFileSync(BROWSER_STATS_FILE, 'utf8'))
+    return {
+      install_count: Number(raw.install_count) || 0,
+      last_install_at: Number(raw.last_install_at) || 0,
+      last_install_ok: !!raw.last_install_ok,
+      install_error: String(raw.install_error || ''),
+      total: Number(raw.total) || 0,
+      success: Number(raw.success) || 0,
+      failed: Number(raw.failed) || 0,
+      total_ms: Number(raw.total_ms) || 0,
+      last_at: Number(raw.last_at) || 0,
+      last_error: String(raw.last_error || ''),
+    }
+  } catch (e) {
+    if (existsSync(BROWSER_STATS_FILE)) log(`浏览器通道统计读取失败 (重置统计): ${e?.stack || e}`)
+    return blank
+  }
+})()
+
+function saveBrowserStats() {
+  try {
+    writeFileSync(BROWSER_STATS_FILE, JSON.stringify(browserStats, null, 2))
+  } catch (e) {
+    log(`浏览器通道统计写入失败: ${e?.stack || e}`)
+  }
+}
+
+function recordBrowserFetch(ok, ms, error) {
+  browserStats.total += 1
+  if (ok) browserStats.success += 1
+  else {
+    browserStats.failed += 1
+    browserStats.last_error = String(error || '').slice(0, 400)
+  }
+  browserStats.total_ms += ms
+  browserStats.last_at = Date.now()
+  saveBrowserStats()
+}
+
+function detectBrowserEnv() {
+  const pkgExists = existsSync(BROWSER_PKG_JSON)
+  let version = ''
+  if (pkgExists) {
+    try {
+      version = String(JSON.parse(readFileSync(BROWSER_PKG_JSON, 'utf8')).version || '')
+    } catch (e) {
+      log(`playwright-core 包版本读取失败: ${e?.stack || e}`)
+    }
+  }
+  const chrome = findChromiumBinary()
+  return {
+    ready: pkgExists && !!chrome,
+    install_dir: SCRIPT_DIR,
+    browsers_dir: BROWSER_BROWSERS_DIR,
+    playwright_core: pkgExists ? BROWSER_PKG_DIR : '',
+    playwright_version: version,
+    chromium_path: chrome || '',
+    installing: browserInstallState.running,
+    install_message: browserInstallState.message,
+    resources: getBrowserResources(),
+  }
+}
+
+function runBrowserCommand(cmd, args, label) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      cwd: SCRIPT_DIR,
+      env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: BROWSER_BROWSERS_DIR },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const append = (chunk) => {
+      for (const line of String(chunk).split(/\r?\n/)) {
+        if (!line.trim()) continue
+        const text = `[browser-install] ${label}: ${line.trim()}`
+        log(text)
+        try { appendFileSync(BROWSER_INSTALL_LOG_FILE, text + '\n') } catch (e) { log(`安装日志写入失败: ${e?.message || e}`) }
+      }
+    }
+    child.stdout.on('data', append)
+    child.stderr.on('data', append)
+    child.on('error', (e) => reject(new Error(`${label} 启动失败: ${e?.message || e}`)))
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${label} 退出码 ${code}`))))
+  })
+}
+
+async function installBrowserRuntime() {
+  if (browserInstallState.running) return { ok: false, message: '安装正在进行中, 请稍后刷新状态' }
+  const gate = checkBrowserResources('安装')
+  if (!gate.ok) {
+    log(`[browser-install] ${gate.message}`)
+    browserInstallState = { running: false, started_at: 0, finished_at: Date.now(), ok: false, message: gate.message }
+    browserStats.install_count += 1
+    browserStats.last_install_at = Date.now()
+    browserStats.last_install_ok = false
+    browserStats.install_error = gate.message
+    saveBrowserStats()
+    return { ok: false, message: gate.message }
+  }
+  browserInstallState = { running: true, started_at: Date.now(), finished_at: 0, ok: false, message: '安装 playwright-core...' }
+  log(`[browser-install] 开始在脚本同目录安装 Playwright + Chromium → ${SCRIPT_DIR}`)
+  try {
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+    await runBrowserCommand(npmCmd, ['install', 'playwright-core', '--prefix', SCRIPT_DIR, '--no-save', '--no-audit', '--no-fund'], 'npm install')
+    browserInstallState.message = '下载 Chromium 浏览器...'
+    const cli = path.join(BROWSER_PKG_DIR, 'cli.js')
+    if (!existsSync(cli)) throw new Error(`未找到 playwright-core CLI: ${cli}`)
+    await runBrowserCommand(process.execPath, [cli, 'install', 'chromium'], 'playwright install chromium')
+    const env = detectBrowserEnv()
+    if (!env.ready) throw new Error(`安装结束但未检测到可用 Chromium (${env.chromium_path || '未找到'})`)
+    browserInstallState = { running: false, started_at: browserInstallState.started_at, finished_at: Date.now(), ok: true, message: `就绪: playwright-core ${env.playwright_version}` }
+    browserStats.install_count += 1
+    browserStats.last_install_at = Date.now()
+    browserStats.last_install_ok = true
+    browserStats.install_error = ''
+    saveBrowserStats()
+    log(`[browser-install] 安装完成: ${env.playwright_core} + ${env.chromium_path}`)
+    return { ok: true, message: `Playwright + Chromium 已就绪 (${env.chromium_path})` }
+  } catch (e) {
+    const msg = String(e?.message || e).slice(0, 500)
+    browserInstallState = { running: false, started_at: browserInstallState.started_at, finished_at: Date.now(), ok: false, message: msg }
+    browserStats.install_count += 1
+    browserStats.last_install_at = Date.now()
+    browserStats.last_install_ok = false
+    browserStats.install_error = msg
+    saveBrowserStats()
+    log(`[browser-install] 安装失败: ${e?.stack || e}`)
+    return { ok: false, message: `安装失败: ${msg} (详见运行日志)` }
+  }
+}
+
+function parseBrowserCookies(cookieStr) {
+  const out = []
+  for (const part of String(cookieStr || '').split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const name = part.slice(0, idx).trim()
+    const value = part.slice(idx + 1).trim()
+    if (name) out.push({ name, value, domain: '.goofish.com', path: '/', httpOnly: false, secure: true })
+  }
+  return out
+}
+
+async function executeBrowserFetchTask(payload, taskId = 0) {
+  const started = Date.now()
+  const urlText = String(payload?.url || '')
+  const cookieStr = String(payload?.cookie || '')
+  const captureApis = (Array.isArray(payload?.capture_apis) ? payload.capture_apis : []).filter((a) => BROWSER_ALLOWED_APIS.has(String(a)))
+  const fail = (err) => {
+    recordBrowserFetch(false, Date.now() - started, err)
+    log(`浏览器抓取任务${taskId ? ` #${taskId}` : ''} 失败 (${Date.now() - started}ms): ${err}`)
+    return { ok: false, data: { error: err, responses: [], set_cookie: [] } }
+  }
+  if (browserFetchRunning) return fail('已有浏览器抓取任务在执行, 本轮跳过以保护服务器内存')
+  if (!cookieStr) return fail('任务缺少账号 Cookie')
+  if (!captureApis.length) return fail('任务缺少合法 capture_apis')
+  let target
+  try {
+    target = new URL(urlText)
+  } catch {
+    return fail(`页面 URL 非法: ${urlText.slice(0, 120)}`)
+  }
+  if (target.protocol !== 'https:' || target.hostname !== 'www.goofish.com' || !['/item', '/personal'].includes(target.pathname)) {
+    return fail(`页面 URL 不在允许范围: ${urlText.slice(0, 120)}`)
+  }
+  if (!existsSync(BROWSER_PKG_JSON)) return fail('未安装 playwright-core, 请在面板「浏览器抓取通道」点「下载安装 Playwright + Chromium」')
+  const chrome = findChromiumBinary()
+  if (!chrome) return fail('未检测到 Chromium 浏览器, 请在面板「浏览器抓取通道」点「下载安装 Playwright + Chromium」')
+  let chromium
+  try {
+    chromium = createRequire(import.meta.url)(BROWSER_PKG_DIR).chromium
+  } catch (e) {
+    return fail(`加载 playwright-core 失败: ${e?.stack || e}`)
+  }
+  if (!chromium) return fail('playwright-core 未提供 chromium')
+  const gate = checkBrowserResources('抓取')
+  if (!gate.ok) {
+    log(`[browser_fetch] ${gate.message}`)
+    return fail(gate.message)
+  }
+
+  const timeoutMs = Math.min(Math.max(Math.round(Number(payload?.timeout_ms) || 18_000), 5_000), 18_000)
+  browserFetchRunning = true
+  let browser
+  try {
+    browser = await chromium.launch({
+      executablePath: chrome,
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-software-rasterizer',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints',
+        '--renderer-process-limit=1',
+        '--js-flags=--max-old-space-size=256',
+      ],
+      timeout: Math.min(timeoutMs, 10_000),
+    })
+    const context = await browser.newContext({
+      userAgent: resolveChromeUA().ua,
+      viewport: { width: 1366, height: 768 },
+      locale: 'zh-CN',
+      timezoneId: 'Asia/Shanghai',
+    })
+    await context.addCookies(parseBrowserCookies(cookieStr))
+    const page = await context.newPage()
+    const captured = new Map()
+    const pending = []
+    page.on('response', (response) => {
+      const u = response.url()
+      const api = captureApis.find((a) => u.includes(`/h5/${a}/`))
+      if (!api || captured.has(api)) return
+      pending.push(response.text().then((text) => {
+        if (!captured.has(api)) captured.set(api, { api, url: u, status: response.status(), text: String(text || '').slice(0, 4 * 1024 * 1024) })
+      }).catch((e) => log(`[browser_fetch] 响应体读取失败 (${api}): ${e?.stack || e}`)))
+    })
+    await page.goto(urlText, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
+    // 个人主页评价需点「信用及评价」才会发出 trade.rate.list, 与原项目一致 (失败不致命)
+    if (target.pathname === '/personal' && captureApis.includes('mtop.idle.web.trade.rate.list')) {
+      await page.getByText('信用及评价', { exact: false }).first().click({ timeout: 2500 }).catch((e) => log(`[browser_fetch] 评价选项卡点击未执行: ${e?.message || e}`))
+    }
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline && (captured.size < captureApis.length || pending.length)) {
+      if (pending.length) await Promise.race([Promise.allSettled(pending.splice(0)), sleep(250)])
+      else await sleep(200)
+    }
+    const responses = captureApis.map((a) => captured.get(a)).filter(Boolean)
+    const cookies = await context.cookies()
+    const setCookie = cookies.length ? [cookies.map((c) => `${c.name}=${c.value}`).join('; ')] : []
+    if (!responses.length) return fail(`未捕获任何目标 mtop 响应 (期望: ${captureApis.join(', ')})`)
+    const ms = Date.now() - started
+    recordBrowserFetch(true, ms, '')
+    log(`浏览器抓取任务${taskId ? ` #${taskId}` : ''}: ${target.pathname} → 捕获 ${responses.map((r) => `${r.api}:${r.status}(${(r.text.length / 1024).toFixed(1)}KB)`).join(', ')} (${ms}ms)`)
+    return { ok: true, data: { responses, set_cookie: setCookie } }
+  } catch (e) {
+    return fail(`浏览器抓取异常: ${e?.stack || e}`)
+  } finally {
+    if (browser) await browser.close().catch((err) => log(`浏览器关闭失败: ${err?.stack || err}`))
+    browserFetchRunning = false
+  }
+}
+
 /**
  * 领取并执行一轮任务 (v2.2.0 逐后台): 任务 id 各后台独立编号 — 哪家后台下发的任务,
  * 领取与结果回报都只对哪家 (绝不串号); 无任务静默返回; 单任务异常不影响后续任务与轮询循环。
@@ -2543,7 +2889,9 @@ async function pollTasksOnce(b) {
         ? await executeHttpFetchTask(payload, taskId)
         : task?.type === 'send_message'
           ? await executeSendMessageTask(payload)
-          : { ok: false, data: { errors: [`未知任务类型: ${String(task?.type).slice(0, 32)}`] } }
+          : task?.type === 'browser_fetch'
+            ? await executeBrowserFetchTask(payload, taskId)
+            : { ok: false, data: { errors: [`未知任务类型: ${String(task?.type).slice(0, 32)}`] } }
     } catch (e) {
       result = { ok: false, data: { errors: [String(e?.message || e).slice(0, 200)] } }
     }
@@ -3010,6 +3358,34 @@ async function handlePanelApi(req, res, pathname, query, readBodyBuffer) {
     return sendJson(200, { ok: true, source, file: path.basename(LOG_FILE), count: lines.length, lines })
   }
 
+  if (pathname === '/api/panel/browser/status') {
+    let installLogs = []
+    try {
+      installLogs = readFileSync(BROWSER_INSTALL_LOG_FILE, 'utf8').split('\n').filter((l) => l.trim()).slice(-80)
+    } catch (e) {
+      if (existsSync(BROWSER_INSTALL_LOG_FILE)) log(`浏览器安装日志读取失败: ${e?.stack || e}`)
+    }
+    return sendJson(200, {
+      ok: true,
+      env: detectBrowserEnv(),
+      stats: {
+        ...browserStats,
+        avg_ms: browserStats.success ? Math.round(browserStats.total_ms / browserStats.success) : 0,
+      },
+      install_log: installLogs,
+    })
+  }
+
+  if (pathname === '/api/panel/browser/install' && req.method === 'POST') {
+    const gate = checkBrowserResources('安装')
+    if (!gate.ok) {
+      log(`[browser-install] ${gate.message}`)
+      return sendJson(200, { ok: false, started: false, message: gate.message })
+    }
+    void installBrowserRuntime()
+    return sendJson(200, { ok: true, started: true, message: '已开始在脚本同目录安装 Playwright + Chromium, 点「刷新统计」查看就绪状态, 安装详情见「运行日志」' })
+  }
+
   if (pathname === '/api/panel/service' && req.method === 'POST') {
     let body = {}
     try {
@@ -3224,6 +3600,21 @@ th { color:var(--mut); font-weight:500; font-size:12px }
         <button id="procRestartBtn" class="btn ghost">重启进程</button>
       </div>
       <p class="muted small" style="margin-top:8px">停止/启动/重启只作用于监听引擎 (账号连接与轮询), 面板保持可用, 停止状态在进程重启后保持; 「重启进程」派生新进程加载当前脚本与 .env (约 3~6 秒, 面板短暂中断)。</p>
+    </section>
+
+    <section class="card">
+      <div class="card-h"><h2>浏览器抓取通道 (Playwright + Chromium)</h2>
+        <div style="display:flex; gap:8px; align-items:center">
+          <span id="browserBadge" class="badge dim">检测中</span>
+          <button id="browserRefresh" class="btn sm">刷新统计</button>
+          <button id="browserLogRefresh" class="btn sm">手动刷新日志</button>
+        </div>
+      </div>
+      <div class="kv" id="browserKv"></div>
+      <div class="rowbtns"><button id="browserInstallBtn" class="btn primary">下载安装 Playwright + Chromium</button></div>
+      <p class="muted small" style="margin-top:8px" id="browserInfo"></p>
+      <pre id="browserInstallLog" class="logbox" style="max-height:180px; margin-top:8px">点「刷新统计」加载安装日志</pre>
+      <p class="muted small" style="margin-top:6px">仅商品详情/卖家信息走此通道, 搜索/消息/订单等原有功能逻辑不变。安装到本脚本同目录 (node_modules/playwright-core + .playwright-browsers); 统计与安装日志手动刷新, 执行详情见下方运行日志。</p>
     </section>
 
     <section class="card">
@@ -3458,6 +3849,39 @@ th { color:var(--mut); font-weight:500; font-size:12px }
     }).catch(function (e) { alert('保存失败: ' + e.message) }).finally(function () { $('cfgSave').disabled = false })
   }
 
+  function renderBrowser(j) {
+    var e = j.env || {}, s = j.stats || {}
+    var b = $('browserBadge')
+    if (e.installing) { b.className = 'badge warn'; b.textContent = '安装中' }
+    else if (e.ready) { b.className = 'badge ok'; b.textContent = '● 就绪' }
+    else { b.className = 'badge bad'; b.textContent = '○ 未安装' }
+    $('browserKv').innerHTML =
+      '<div><b>' + (s.total || 0) + '</b>抓取总请求</div>' +
+      '<div><b>' + (s.success || 0) + '</b>成功</div>' +
+      '<div><b>' + (s.failed || 0) + '</b>失败</div>' +
+      '<div><b>' + (s.avg_ms || 0) + 'ms</b>平均耗时</div>' +
+      '<div><b>' + (s.install_count || 0) + '</b>安装次数</div>' +
+      '<div><b>' + (s.last_at ? fmtTime(s.last_at) : '-') + '</b>最近执行</div>'
+    var res = e.resources || {}
+    var resText = res.ok ? ('可用内存 ' + res.available_mb + '/' + res.total_mb + 'MB, Swap ' + res.swap_free_mb + '/' + res.swap_total_mb + 'MB, 磁盘 ' + res.disk_free_mb + 'MB') : ('资源读取失败: ' + (res.error || '未知'))
+    $('browserInfo').textContent = '安装目录: ' + (e.install_dir || '') + ' | playwright-core: ' + (e.playwright_version || '未安装') + ' | Chromium: ' + (e.chromium_path || '未检测到') + ' | ' + resText + (s.last_error ? ' | 最近错误: ' + s.last_error : '')
+    $('browserInstallLog').textContent = (j.install_log || []).join('\\n') || '(暂无安装日志)'
+    $('browserInstallBtn').disabled = !!e.installing
+  }
+
+  function loadBrowser() {
+    return api('/api/panel/browser/status').then(renderBrowser).catch(function (e) { $('browserInfo').textContent = '统计加载失败: ' + e.message })
+  }
+
+  function installBrowser() {
+    if (!window.confirm('确认在脚本同目录下载安装 playwright-core + Chromium? 小内存服务器需先配置至少 1GB Swap, 否则会被资源门槛拦截。安装详情见运行日志。')) return
+    $('browserInstallBtn').disabled = true
+    api('/api/panel/browser/install', { json: {} }).then(function (j) {
+      appendLog(j.message || '浏览器通道安装已启动')
+      if (j.ok === false) { alert(j.message || '资源不足, 安装已拦截'); $('browserInstallBtn').disabled = false; loadBrowser() }
+    }).catch(function (e) { alert('启动安装失败: ' + e.message); $('browserInstallBtn').disabled = false })
+  }
+
   function loadLogs() {
     var n = $('logLines').value
     $('logRefresh').disabled = true
@@ -3499,7 +3923,7 @@ th { color:var(--mut); font-weight:500; font-size:12px }
     $('logBody').textContent = '[xianyu-proxy] ' + ts + ' ' + text + '\\n' + $('logBody').textContent
   }
 
-  function refreshAll() { refreshStatus(); loadConfig(); loadLogs() }
+  function refreshAll() { refreshStatus(); loadConfig(); loadBrowser(); loadLogs() }
 
   $('loginBtn').addEventListener('click', doLogin)
   $('secretInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin() })
@@ -3509,6 +3933,9 @@ th { color:var(--mut); font-weight:500; font-size:12px }
   $('cfgSave').addEventListener('click', saveConfig)
   $('logRefresh').addEventListener('click', loadLogs)
   $('logLines').addEventListener('change', loadLogs)
+  $('browserRefresh').addEventListener('click', loadBrowser)
+  $('browserLogRefresh').addEventListener('click', loadLogs)
+  $('browserInstallBtn').addEventListener('click', installBrowser)
   $('stopBtn').addEventListener('click', function () { service('stop', '确认停止服务? 全部账号连接将下线, 自动回复/自动发货/拉单暂停 (面板保持可用)。') })
   $('startBtn').addEventListener('click', function () { service('start', null) })
   $('restartBtn').addEventListener('click', function () { service('restart', '确认重启服务? 账号连接将重建。') })
